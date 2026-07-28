@@ -38,7 +38,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
     },
     "llm": {
         "provider": "anthropic_compatible",
-        "model": "${DEEPSEEK_MODEL:deepseek-chat}",
+        "model": "${DEEPSEEK_MODEL:deepseek-v4-flash}",
         "api_key": "${DEEPSEEK_API_KEY:}",
         "base_url": "${DEEPSEEK_ANTHROPIC_BASE_URL:https://api.deepseek.com/anthropic}",
         "temperature": 0.0,
