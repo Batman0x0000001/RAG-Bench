@@ -25,7 +25,7 @@ def main() -> None:
     parser.add_argument(
         "--source-type",
         default=None,
-        help="Default source folder when --path is omitted. Defaults to data.default_source_type or github.",
+        help="Source folder when --path is omitted. Defaults to data.source_type.",
     )
     parser.add_argument("--limit", type=int, default=None, help="Max source files to parse.")
     parser.add_argument("--extract", action="store_true", help="Extract zip archives before parsing json/txt files.")
@@ -34,7 +34,7 @@ def main() -> None:
     setup_logging()
     config = load_config(args.config)
     data_config = config["data"]
-    source_type = args.source_type or data_config.get("default_source_type", "github")
+    source_type = args.source_type or data_config["source_type"]
 
     if args.extract:
         extracted = extract_archives(data_config["archives_dir"], data_config["documents_dir"])

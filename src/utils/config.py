@@ -116,9 +116,11 @@ def _expand_env(value: Any) -> Any:
     match = ENV_PATTERN.match(value)
     if not match:
         return value
-
     name, default = match.groups()
-    return os.getenv(name, default or "")
+    resolved = os.getenv(name, default or "")
+    if re.fullmatch(r"-?\d+", resolved):
+        return int(resolved)
+    return resolved
 
 
 def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any]:
@@ -131,23 +133,146 @@ def _deep_merge(base: dict[str, Any], override: dict[str, Any]) -> dict[str, Any
     return merged
 
 
+def _read_config(path: Path) -> dict[str, Any]:
+    with path.open("r", encoding="utf-8") as file:
+        value = json.load(file) if path.suffix.lower() == ".json" else yaml.safe_load(file)
+    if not isinstance(value, dict):
+        raise ValueError(f"Configuration must be an object: {path}")
+    return value
+
+
 def load_config(config_path: str | Path | None = None) -> dict[str, Any]:
-    """读取项目配置：默认值来自代码，环境变量来自 .env，可选配置文件只做局部覆盖。"""
-    load_dotenv()
-    config = copy.deepcopy(DEFAULT_CONFIG)
-
+    """加载完整 R49c2 baseline；自定义文件只覆盖 main.yaml 中的显式值。"""
+    load_dotenv(PROJECT_ROOT / ".env")
+    config = _read_config(MAIN_CONFIG_PATH)
     if config_path:
-        path = Path(config_path)
-        with path.open("r", encoding="utf-8") as file:
-            if path.suffix.lower() == ".json":
-                override = json.load(file) or {}
-            else:
-                override = yaml.safe_load(file) or {}
-        config = _deep_merge(config, override)
-
-    return _expand_env(config)
+        override_path = Path(config_path).resolve()
+        if override_path != MAIN_CONFIG_PATH.resolve():
+            config = _deep_merge(config, _read_config(override_path))
+    resolved = _expand_env(config)
+    validate_config(resolved)
+    return resolved
 
 
-def project_path(path: str | Path) -> Path:
-    """把配置中的相对路径解析为当前项目下的绝对路径。"""
-    return Path(path).expanduser().resolve()
+def _require(config: dict[str, Any], path: str) -> Any:
+    value: Any = config
+    for key in path.split("."):
+        if not isinstance(value, dict) or key not in value:
+            raise ValueError(f"Missing required configuration: {path}")
+        value = value[key]
+    return value
+
+
+def validate_config(config: dict[str, Any]) -> None:
+    """校验唯一主流程的完整、显式配置。"""
+    positive_integer_paths = (
+        "data.expected_questions",
+        "qdrant.vector_size",
+        "llm.max_tokens",
+        "retrieval.fixed_document_budget",
+        "retrieval.dense_candidate_k",
+        "retrieval.bm25_candidate_k",
+        "retrieval.hybrid_candidate_k",
+        "retrieval.deep_dense_candidate_k",
+        "retrieval.deep_bm25_candidate_k",
+        "retrieval.deep_hybrid_candidate_k",
+        "retrieval.channel_rrf_k",
+        "retrieval.max_queries",
+        "retrieval.query_parallelism",
+        "retrieval.rrf_k",
+        "retrieval.candidate_documents",
+        "retrieval.candidate_archive_documents",
+        "retrieval.deep_candidate_documents",
+        "retrieval.deep_rerank_chunk_chars",
+        "retrieval.deep_rerank_pool_cap",
+        "retrieval.deep_rerank_rrf_keep",
+        "retrieval.reserved_documents_per_task",
+        "retrieval.completeness_candidate_documents",
+        "retrieval.completeness_candidate_archive_documents",
+        "retrieval.completeness_reserved_documents_per_task",
+        "retrieval.max_documents",
+        "retrieval.chunks_per_document",
+        "retrieval.rerank_chunk_chars",
+        "retrieval.fusion_guard_top_k",
+        "retrieval.fusion_guard_max_promotions",
+        "retrieval.fusion_guard_chunk_chars",
+        "retrieval.max_parent_chunks",
+        "retrieval.answer_context_max_chunks",
+        "retrieval.max_follow_up_queries",
+        "retrieval.max_retrieval_rounds",
+        "retrieval.entity_max_document_frequency",
+        "retrieval.entity_seed_documents",
+        "retrieval.max_linked_documents",
+        "retrieval.entity_chunks_per_document",
+        "graph.recursion_limit",
+        "cross_encoder.batch_size",
+        "cross_encoder.predict_timeout_seconds",
+        "cross_encoder.promote_top_k",
+        "cross_encoder.verify_trigger_top_k",
+        "cross_encoder.verify_search_top_k",
+        "cross_encoder.verify_group_size",
+        "cross_encoder.enrich_top_k",
+        "cross_encoder.enrich_max_chunks",
+        "cross_encoder.trace_top_k",
+    )
+    for path in positive_integer_paths:
+        value = _require(config, path)
+        if not isinstance(value, int) or isinstance(value, bool) or value <= 0:
+            raise ValueError(f"{path} must be a positive integer")
+
+    required_strings = (
+        "data.name",
+        "data.source_type",
+        "data.archives_dir",
+        "data.documents_dir",
+        "data.gold_questions_file",
+        "data.questions_file",
+        "data.manifest_file",
+        "qdrant.url",
+        "qdrant.collection",
+        "qdrant.distance",
+        "embedding.provider",
+        "embedding.model",
+        "embedding.base_url",
+        "llm.provider",
+        "llm.model",
+        "llm.base_url",
+        "experiment.variant",
+        "cross_encoder.model_path",
+        "cross_encoder.model_id",
+        "cross_encoder.model_tree_sha256",
+        "cross_encoder.device",
+        "output.runs_dir",
+    )
+    for path in required_strings:
+        if not isinstance(_require(config, path), str):
+            raise ValueError(f"{path} must be a string")
+
+    retrieval = config["retrieval"]
+    cross_encoder = config["cross_encoder"]
+    if retrieval["mode"] not in {"dense", "bm25", "rank_sum", "rrf"}:
+        raise ValueError("retrieval.mode is invalid")
+    if not isinstance(retrieval["text_section_weight"], (int, float)):
+        raise ValueError("retrieval.text_section_weight must be numeric")
+    if retrieval["deep_rerank_rrf_keep"] > retrieval["deep_rerank_pool_cap"]:
+        raise ValueError("retrieval.deep_rerank_rrf_keep must not exceed deep_rerank_pool_cap")
+    if retrieval["deep_rerank_pool_cap"] > retrieval["deep_candidate_documents"]:
+        raise ValueError("retrieval.deep_rerank_pool_cap must not exceed deep_candidate_documents")
+    if retrieval["answer_context_max_chunks"] > retrieval["max_parent_chunks"]:
+        raise ValueError("retrieval.answer_context_max_chunks must not exceed max_parent_chunks")
+
+    for name, value in config["features"].items():
+        if not isinstance(value, bool):
+            raise ValueError(f"features.{name} must be boolean")
+    if cross_encoder["enabled"] is not True:
+        raise ValueError("cross_encoder.enabled must be true for the R49c2 main workflow")
+    if cross_encoder["device"] not in {"cuda", "cpu"}:
+        raise ValueError("cross_encoder.device must be 'cuda' or 'cpu'")
+    if cross_encoder["score_deep_rounds_only"] is not True:
+        raise ValueError("cross_encoder.score_deep_rounds_only must be true")
+    if cross_encoder["promote_deep_rounds_only"] is not True:
+        raise ValueError("cross_encoder.promote_deep_rounds_only must be true")
+    if cross_encoder["verify_trigger_top_k"] > cross_encoder["verify_search_top_k"]:
+        raise ValueError("cross_encoder.verify_trigger_top_k must not exceed verify_search_top_k")
+    if cross_encoder["verify_search_top_k"] > cross_encoder["promote_top_k"]:
+        raise ValueError("cross_encoder.verify_search_top_k must not exceed promote_top_k")

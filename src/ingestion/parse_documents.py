@@ -13,7 +13,6 @@ from langchain_text_splitters import RecursiveCharacterTextSplitter
 
 
 DSID_PATTERN = re.compile(r"(dsid_[A-Za-z0-9]+)")
-CONTROL_KEYS = {"dataset_doc_uuid", "title_field_name", "content_field_names"}
 METADATA_KEYS = {
     "repo",
     "pr_number",
@@ -432,14 +431,6 @@ def _load_text_document(
             "field_names": ["text"],
         },
     )
-
-
-def parse_document_file(
-    path: Path,
-    documents_dir: Path,
-    source_type_hint: str = "github",
-) -> list[Document]:
-    return EnterpriseRagLoader(path, documents_dir, source_type_hint).load()
 
 
 def split_documents(documents: Iterable[Document]) -> list[Document]:

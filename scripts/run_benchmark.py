@@ -3,7 +3,11 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import time
 from pathlib import Path
+
+import httpx
+from openai import APIConnectionError
 
 from src.chains.langchain_rag import ANSWER_PROMPT, build_chat_model
 from src.evaluation.answer_writer import (
@@ -18,12 +22,15 @@ from src.evaluation.experiment_protocol import (
     write_question_metrics_outputs,
     write_run_manifest,
 )
-from src.evaluation.experiment_config import apply_experiment_variant, get_dataset
+from src.evaluation.experiment_config import ABLATION_VARIANTS, apply_experiment_variant
 from src.graphs.nodes import (
     ANSWER_REPAIR_PROMPT,
     EVIDENCE_PROMPT,
-    P0_EVIDENCE_PROMPT,
+    EVIDENCE_REPAIR_PROMPT,
     RERANK_PROMPT,
+    RERANK_VERIFY_FINAL_PROMPT,
+    RERANK_VERIFY_GROUP_PROMPT,
+    RERANK_VERIFY_PROMPT_VERSION,
 )
 from src.graphs.planning import PLAN_PROMPT
 from src.graphs.workflow import build_rag_graph
@@ -36,6 +43,57 @@ from src.retrieval.vector_retriever import (
 )
 from src.utils.config import load_config
 from src.utils.logging import setup_logging
+
+
+CONNECTION_ERRORS = (APIConnectionError, httpx.ConnectError, httpx.ReadError)
+
+
+def benchmark_prompt_texts() -> dict[str, str]:
+    """返回所有影响主流程行为的prompt正文，供run manifest统一哈希。"""
+    return {
+        "planning": PLAN_PROMPT,
+        "rerank": RERANK_PROMPT,
+        "rerank_verify_group": RERANK_VERIFY_GROUP_PROMPT,
+        "rerank_verify_final": RERANK_VERIFY_FINAL_PROMPT,
+        "rerank_verify_version": RERANK_VERIFY_PROMPT_VERSION,
+        "evidence": EVIDENCE_PROMPT,
+        "evidence_repair": EVIDENCE_REPAIR_PROMPT,
+        "answer": str(ANSWER_PROMPT),
+        "answer_repair": ANSWER_REPAIR_PROMPT,
+    }
+
+
+def invoke_question_with_retry(
+    graph,
+    question: dict,
+    *,
+    recursion_limit: int,
+    attempts: int = 5,
+    base_delay_seconds: float = 15.0,
+) -> dict:
+    """运行单题；外部 API 瞬时断连（SiliconFlow/DeepSeek）时指数退避重试。"""
+    question_id = question["question_id"]
+    for attempt in range(1, attempts + 1):
+        try:
+            return graph.invoke(
+                {"question": question["question"]},
+                config={"recursion_limit": recursion_limit},
+            )
+        except CONNECTION_ERRORS as exc:
+            if attempt == attempts:
+                raise
+            delay = base_delay_seconds * (2 ** (attempt - 1))
+            logging.warning(
+                "Transient connection error on %s (attempt %d/%d), "
+                "retrying in %.0fs: %s",
+                question_id,
+                attempt,
+                attempts,
+                delay,
+                exc,
+            )
+            time.sleep(delay)
+    raise RuntimeError("unreachable")
 
 
 def iter_questions(
@@ -86,11 +144,7 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Run the adaptive RAG benchmark graph.")
     parser.add_argument("--config", default=None, help="Optional YAML/JSON config override file.")
     parser.add_argument("--run-name", default=None)
-    parser.add_argument(
-        "--workflow-profile", choices=("stage26", "p0_candidate"), default=None
-    )
-    parser.add_argument("--variant", default=None)
-    parser.add_argument("--dataset", default=None)
+    parser.add_argument("--variant", choices=tuple(ABLATION_VARIANTS), default=None)
     parser.add_argument("--limit", type=int, default=None)
     parser.add_argument(
         "--question-source-type",
@@ -114,24 +168,11 @@ def main() -> None:
     config = load_config(args.config)
     if args.run_name:
         config["run_name"] = args.run_name
-    profile = args.workflow_profile or config.get("workflow", {}).get(
-        "profile", "stage26"
-    )
-    config.setdefault("workflow", {})["profile"] = profile
-    if profile == "p0_candidate":
-        variant = args.variant or config.get("experiment", {}).get("variant", "p0_full")
+    if args.variant:
+        variant = args.variant
         config = apply_experiment_variant(config, variant)
-        dataset_name = args.dataset or config.get("experiment", {}).get(
-            "dataset", "github_dev"
-        )
-        dataset = get_dataset(dataset_name)
-        config["experiment"]["dataset"] = dataset_name
-        config["data"]["questions_file"] = dataset.blind_questions_file
-        config["data"]["manifest_file"] = dataset.manifest_file
-        config["data"]["default_source_type"] = dataset.source_type
-        config["qdrant"]["collection"] = dataset.qdrant_collection
     run_dir = prepare_run_dir(config)
-    default_source_type = config["data"].get("default_source_type", "github")
+    default_source_type = config["data"]["source_type"]
     question_source_type = (
         None if args.all_questions else args.question_source_type or default_source_type
     )
@@ -161,29 +202,34 @@ def main() -> None:
         ),
         mode=str(retrieval_config.get("mode", "rrf")),
     )
+    # 第二轮补检索使用固定深度候选池，主流程始终注入该检索器。
+    deep_retriever = build_hybrid_candidate_retriever(
+        config["qdrant"],
+        embeddings,
+        manifest_documents,
+        dense_k=int(retrieval_config["deep_dense_candidate_k"]),
+        bm25_k=int(retrieval_config["deep_bm25_candidate_k"]),
+        candidate_k=int(retrieval_config["deep_hybrid_candidate_k"]),
+        rrf_k=int(retrieval_config["channel_rrf_k"]),
+        text_section_weight=float(retrieval_config["text_section_weight"]),
+        mode=str(retrieval_config["mode"]),
+    )
     logging.info("Local BM25 index is ready")
     logging.info("Entity link index contains %d reusable identifiers", len(entity_index))
     graph = build_rag_graph(
-        profile,
         retriever,
         llm,
         parent_documents,
         config,
         entity_index=entity_index,
+        deep_retriever=deep_retriever,
     )
 
-    prompt_texts = {
-        "planning": PLAN_PROMPT,
-        "rerank": RERANK_PROMPT,
-        "stage26_evidence": EVIDENCE_PROMPT,
-        "p0_evidence": P0_EVIDENCE_PROMPT,
-        "answer": str(ANSWER_PROMPT),
-        "answer_repair": ANSWER_REPAIR_PROMPT,
-    }
-    write_run_manifest(
-        run_dir / "run_manifest.json",
-        build_run_manifest(config, project_root=Path.cwd(), prompt_texts=prompt_texts),
+    prompt_texts = benchmark_prompt_texts()
+    run_manifest = build_run_manifest(
+        config, project_root=Path.cwd(), prompt_texts=prompt_texts
     )
+    write_run_manifest(run_dir / "run_manifest.json", run_manifest)
 
     answers_file = run_dir / "answers.jsonl"
     retrieved_file = run_dir / "retrieved_docs.jsonl"
@@ -200,9 +246,10 @@ def main() -> None:
     ):
         question_id = question["question_id"]
         logging.info("Answering %s", question_id)
-        state = graph.invoke(
-            {"question": question["question"]},
-            config={"recursion_limit": int(config["graph"].get("recursion_limit", 20))},
+        state = invoke_question_with_retry(
+            graph,
+            question,
+            recursion_limit=int(config["graph"].get("recursion_limit", 20)),
         )
         append_answer(
             answers_file,
@@ -221,6 +268,16 @@ def main() -> None:
         )
 
     write_question_metrics_outputs(question_metrics, run_dir)
+    run_manifest["observed_model_ids"] = sorted(
+        {
+            str(call.get("model"))
+            for row in question_metrics
+            for call in row.get("model_calls", [])
+            if call.get("model")
+        }
+    )
+    run_manifest["completed_question_count"] = len(question_metrics)
+    write_run_manifest(run_dir / "run_manifest.json", run_manifest)
     logging.info("Wrote answers to %s", answers_file)
 
 

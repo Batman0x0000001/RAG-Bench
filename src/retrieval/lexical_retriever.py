@@ -31,6 +31,8 @@ class LocalBM25Retriever(BaseRetriever):
     k: int = 30
     k1: float = 1.5
     b: float = 0.75
+    # 保留参数仅为 API 兼容；section 先验只在通道融合层应用一次，
+    # 避免 BM25 内部与 HybridCandidateRetriever 融合各降权一次（0.8 × 0.8）。
     text_section_weight: float = 0.8
 
     _postings: dict[str, list[tuple[int, int]]] = PrivateAttr(default_factory=dict)
@@ -79,18 +81,9 @@ class LocalBM25Retriever(BaseRetriever):
                     term_frequency * (self.k1 + 1.0) / denominator
                 )
 
-        weighted_scores = {
-            index: score
-            * (
-                self.text_section_weight
-                if self.documents[index].metadata.get("section") == "text"
-                else 1.0
-            )
-            for index, score in scores.items()
-        }
         ranked = sorted(
-            weighted_scores,
-            key=lambda index: (-weighted_scores[index], index),
+            scores,
+            key=lambda index: (-scores[index], index),
         )[: self.k]
         results: list[Document] = []
         for index in ranked:
@@ -101,7 +94,7 @@ class LocalBM25Retriever(BaseRetriever):
                     metadata={
                         **document.metadata,
                         "retrieval_channels": ["bm25"],
-                        "bm25_score": weighted_scores[index],
+                        "bm25_score": scores[index],
                     },
                 )
             )

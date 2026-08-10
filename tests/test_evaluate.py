@@ -1,21 +1,55 @@
+from __future__ import annotations
+
 from pathlib import Path
-from unittest.mock import patch
+
+import pytest
 
 from scripts.evaluate import run_official_evaluation
 
 
-def test_official_evaluation_subprocess_uses_utf8_mode() -> None:
-    with patch("scripts.evaluate.subprocess.run") as run:
+def test_official_evaluation_maps_anthropic_compatible_environment(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    captured: dict = {}
+
+    def fake_run(command, *, cwd, env, check):
+        captured.update(command=command, cwd=cwd, env=env, check=check)
+
+    monkeypatch.setattr("scripts.evaluate.subprocess.run", fake_run)
+    run_official_evaluation(
+        official_repo=tmp_path,
+        answers_file=tmp_path / "answers.jsonl",
+        questions_file=tmp_path / "questions.jsonl",
+        results_file=tmp_path / "results.json",
+        updated_questions_file=tmp_path / "updated.jsonl",
+        parallelism=3,
+        correction=False,
+        resume=False,
+        llm_config={
+            "provider": "anthropic_compatible",
+            "api_key": "secret",
+            "model": "deepseek-chat",
+            "base_url": "https://api.deepseek.com/anthropic",
+        },
+    )
+
+    assert captured["check"] is True
+    assert captured["env"]["LLM_PROVIDER"] == "anthropic"
+    assert captured["env"]["LLM_API_KEY"] == "secret"
+    assert captured["env"]["LLM_MODEL_NAME"] == "deepseek-chat"
+    assert captured["env"]["ANTHROPIC_BASE_URL"] == "https://api.deepseek.com/anthropic"
+
+
+def test_official_evaluation_rejects_incomplete_llm_config(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="llm.api_key"):
         run_official_evaluation(
-            official_repo=Path("official"),
-            answers_file=Path("answers.jsonl"),
-            questions_file=Path("questions.jsonl"),
-            results_file=Path("results.json"),
-            updated_questions_file=Path("corrected.jsonl"),
+            official_repo=tmp_path,
+            answers_file=tmp_path / "answers.jsonl",
+            questions_file=tmp_path / "questions.jsonl",
+            results_file=tmp_path / "results.json",
+            updated_questions_file=tmp_path / "updated.jsonl",
             parallelism=1,
             correction=False,
             resume=False,
+            llm_config={"provider": "anthropic_compatible"},
         )
-
-    assert run.call_args.kwargs["env"]["PYTHONUTF8"] == "1"
-    assert run.call_args.kwargs["check"] is True

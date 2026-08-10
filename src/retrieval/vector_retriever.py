@@ -224,36 +224,6 @@ def build_parent_document_store(
     return dict(store)
 
 
-def expand_selected_documents(
-    selected_ids: list[str],
-    candidate_groups: dict[str, list[Document]],
-    parent_documents: dict[str, list[Document]],
-    expanded_documents: int,
-    max_parent_chunks: int,
-) -> list[Document]:
-    """为最高排名文件补齐其他语义 section，并保持候选 chunk 优先。"""
-    selected: list[Document] = []
-    for rank, dsid in enumerate(selected_ids):
-        candidates = candidate_groups[dsid]
-        if rank >= expanded_documents or dsid not in parent_documents:
-            selected.extend(candidates)
-            continue
-
-        combined = candidates + parent_documents[dsid]
-        seen: set[str] = set()
-        parent_chunks: list[Document] = []
-        for index, document in enumerate(combined):
-            chunk_id = str(document.metadata.get("chunk_id") or f"{dsid}::{index}")
-            if chunk_id in seen:
-                continue
-            seen.add(chunk_id)
-            parent_chunks.append(document)
-            if len(parent_chunks) >= max_parent_chunks:
-                break
-        selected.extend(parent_chunks)
-    return selected
-
-
 def build_qdrant_client(config: dict[str, Any]) -> QdrantClient:
     api_key = config.get("api_key") or None
     return QdrantClient(url=config["url"], api_key=api_key)

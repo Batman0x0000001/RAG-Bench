@@ -24,6 +24,8 @@ def build_embeddings(config: dict[str, Any]) -> Embeddings:
             base_url=base_url,
             # OpenAI-compatible 服务应让服务端使用目标模型自己的 tokenizer。
             check_embedding_ctx_length=False,
+            # SiliconFlow 偶发 SSL 瞬时断连，提高客户端重试次数
+            max_retries=6,
         )
 
     raise ValueError(f"Unsupported embedding provider: {provider}")

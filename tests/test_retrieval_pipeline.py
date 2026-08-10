@@ -10,6 +10,7 @@ from langchain_core.retrievers import BaseRetriever
 
 from src.graphs.nodes import (
     apply_direct_evidence_guardrail,
+    extract_relevant_window,
     format_candidates,
     format_retrieval_guidance,
     merge_candidate_archives,
@@ -33,7 +34,6 @@ from src.retrieval.vector_retriever import (
     HybridCandidateRetriever,
     SimilarityCandidateRetriever,
     build_parent_document_store,
-    expand_selected_documents,
     reciprocal_rank_fuse,
 )
 from src.retrieval.lexical_retriever import LocalBM25Retriever, tokenize_technical_text
@@ -42,6 +42,104 @@ from src.retrieval.entity_links import (
     expand_documents_by_entity_links,
     extract_link_entities,
 )
+from src.retrieval.cross_encoder import CrossEncoderScorer
+from src.utils.config import load_config
+
+
+def _graph_config(
+    *,
+    retrieval: dict[str, object] | None = None,
+    features: dict[str, object] | None = None,
+) -> dict[str, object]:
+    config = load_config()
+    config["cross_encoder"]["enabled"] = False
+    config["retrieval"].update(retrieval or {})
+    config["features"].update(features or {})
+    return config
+
+
+class _FakeCrossEncoderModel:
+    def __init__(self, delay: float = 0.0, score: float = 1.0) -> None:
+        self.delay = delay
+        self.score = score
+
+    def predict(self, pairs, batch_size=32):
+        import time
+
+        time.sleep(self.delay)
+        return [self.score] * len(pairs)
+
+
+def test_cross_encoder_timeout_aborts() -> None:
+    scorer = CrossEncoderScorer(
+        model_path="unused",
+        device="cuda",
+        predict_timeout_seconds=0.05,
+    )
+    scorer._model = _FakeCrossEncoderModel(delay=0.2)
+    documents = {"a": [Document(page_content="evidence", metadata={"chunk_id": "a::0"})]}
+
+    with pytest.raises(TimeoutError, match="predict exceeded"):
+        scorer.score_documents("question", documents)
+
+    assert scorer.last_status == "inference_timeout"
+
+
+def test_cross_encoder_inference_failure_aborts() -> None:
+    class BrokenModel:
+        def predict(self, pairs, batch_size=32):
+            raise RuntimeError("broken inference")
+
+    scorer = CrossEncoderScorer(model_path="unused", device="cuda")
+    scorer._model = BrokenModel()
+    documents = {"a": [Document(page_content="evidence", metadata={"chunk_id": "a::0"})]}
+
+    with pytest.raises(RuntimeError, match="broken inference"):
+        scorer.score_documents("question", documents)
+
+    assert scorer.last_status == "inference_failed"
+
+
+def test_cross_encoder_missing_model_aborts(tmp_path: Path) -> None:
+    scorer = CrossEncoderScorer(model_path=str(tmp_path / "missing"), device="cuda")
+    documents = {"a": [Document(page_content="evidence", metadata={"chunk_id": "a::0"})]}
+
+    with pytest.raises(FileNotFoundError, match="model path not found"):
+        scorer.score_documents("question", documents)
+
+    assert scorer.last_status == "model_missing"
+
+
+def test_cross_encoder_load_failure_aborts(monkeypatch, tmp_path: Path) -> None:
+    model_dir = tmp_path / "model"
+    model_dir.mkdir()
+    scorer = CrossEncoderScorer(model_path=str(model_dir), device="cuda")
+    documents = {"a": [Document(page_content="evidence", metadata={"chunk_id": "a::0"})]}
+
+    def fail_load(*args, **kwargs):
+        raise RuntimeError("broken model")
+
+    monkeypatch.setattr("sentence_transformers.CrossEncoder", fail_load)
+    with pytest.raises(RuntimeError, match="broken model"):
+        scorer.score_documents("question", documents)
+
+    assert scorer.last_status == "load_failed"
+
+
+def test_cross_encoder_resets_stale_telemetry_per_call() -> None:
+    scorer = CrossEncoderScorer(model_path="unused", device="cuda")
+    scorer.last_status = "inference_failed"
+    scorer.last_error = "stale error"
+    scorer.last_latency_ms = 999.0
+    scorer.last_scored_count = 42
+
+    scores = scorer.score_documents("question", {})
+
+    assert scores == {}
+    assert scorer.last_status == "success"
+    assert scorer.last_error is None
+    assert scorer.last_latency_ms is not None
+    assert scorer.last_scored_count == 0
 
 
 def test_loader_and_splitter_use_standard_documents(tmp_path: Path) -> None:
@@ -269,7 +367,7 @@ def test_rrf_does_not_reserve_entity_links_for_completeness() -> None:
     assert list(fused) == ["base0", "base1"]
 
 
-def test_bm25_downweights_generic_text_sections() -> None:
+def test_bm25_does_not_double_downweight_text_sections() -> None:
     retriever = LocalBM25Retriever(
         documents=[
             Document(
@@ -291,6 +389,9 @@ def test_bm25_downweights_generic_text_sections() -> None:
         "direct",
         "notes",
     ]
+    # BM25 不再应用 section 先验（避免与融合层重复降权 0.8×0.8）；
+    # 两篇内容相同、section 不同的文档得分应一致，顺序仅由索引 tie-break 决定。
+    assert results[0].metadata["bm25_score"] == results[1].metadata["bm25_score"]
 
 
 def test_entity_link_expansion_finds_documents_sharing_ticket() -> None:
@@ -377,7 +478,7 @@ def test_coverage_selection_reuses_one_document_for_all_requirements() -> None:
     assert selected == ["complete"]
 
 
-def test_candidate_archive_keeps_previous_round_documents() -> None:
+def test_candidate_archive_prefers_current_round_documents() -> None:
     previous = {
         "gold": [Document(page_content="gold", metadata={"chunk_id": "gold::0"})]
     }
@@ -387,7 +488,32 @@ def test_candidate_archive_keeps_previous_round_documents() -> None:
 
     merged = merge_candidate_archives(previous, current, max_documents=2)
 
-    assert list(merged) == ["gold", "new"]
+    # 当前轮候选是主真值，旧轮独有候选只在容量允许时保留
+    assert list(merged) == ["new", "gold"]
+
+
+def test_candidate_archive_merges_previous_chunks_without_overflow() -> None:
+    previous = {
+        "gold": [
+            Document(page_content="old chunk", metadata={"chunk_id": "gold::0"}),
+            Document(page_content="old extra", metadata={"chunk_id": "gold::1"}),
+        ],
+        "stale": [
+            Document(page_content="stale", metadata={"chunk_id": "stale::0"})
+        ],
+    }
+    current = {
+        "gold": [Document(page_content="fresh", metadata={"chunk_id": "gold::0"})],
+    }
+
+    merged = merge_candidate_archives(previous, current, max_documents=2)
+
+    # 当前轮候选优先；同 dsid 旧 chunk 追加为补充证据；旧轮独有候选在容量内保留
+    assert list(merged) == ["gold", "stale"]
+    assert [document.page_content for document in merged["gold"]] == [
+        "fresh",
+        "old extra",
+    ]
 
 
 def test_candidate_format_prioritizes_direct_time_evidence() -> None:
@@ -659,6 +785,42 @@ def test_normalize_plan_builds_requirement_tasks_and_conflict_slots() -> None:
         "What are the file and request limits for multipart upload?"
     ]
 
+    multi_without_flag = normalize_plan(
+        {
+            "strategy": "multi_document",
+            "source_scope": "multiple_sources",
+            "document_budget": 4,
+            "requirements": ["rollout schedule", "kill switch name"],
+            "retrieval_tasks": [
+                {"requirement": "rollout schedule", "query": "rollout schedule"},
+                {"requirement": "kill switch name", "query": "kill switch name"},
+            ],
+        },
+        question=(
+            "In the observability change for tool invocation tracking, what is the "
+            "staged rollout schedule and the temporary kill switch name?"
+        ),
+        max_queries=10,
+        max_documents=10,
+    )
+    # requirements 数量不等于文档数量：默认 minimum=1
+    assert multi_without_flag["strategy"] == "multi_document"
+    assert multi_without_flag["minimum_documents"] == 1
+    assert multi_without_flag["requires_multiple_distinct_documents"] is False
+
+    multi_with_flag = normalize_plan(
+        {
+            **multi_without_flag,
+            "requires_multiple_distinct_documents": True,
+        },
+        question=multi_without_flag["queries"][0],
+        max_queries=10,
+        max_documents=10,
+    )
+    # requires_multiple 只保留可解释性标记，不再改变 hard minimum（R49a）
+    assert multi_with_flag["minimum_documents"] == 1
+    assert multi_with_flag["requires_multiple_distinct_documents"] is True
+
     parameter_states = normalize_plan(
         {
             "strategy": "conflicting",
@@ -737,6 +899,50 @@ def test_normalize_plan_builds_requirement_tasks_and_conflict_slots() -> None:
     assert independent_updates["source_scope"] == "multiple_sources"
 
 
+def test_requires_multiple_never_changes_hard_minimum() -> None:
+    plan = normalize_plan(
+        {
+            "strategy": "multi_document",
+            "source_scope": "multiple_sources",
+            "document_budget": 4,
+            "requires_multiple_distinct_documents": True,
+            "requirements": ["requirement one", "requirement two"],
+        },
+        question="Which independent projects contributed to the release?",
+        max_queries=10,
+        max_documents=10,
+    )
+
+    assert plan["strategy"] == "multi_document"
+    assert plan["minimum_documents"] == 1
+    assert plan["requires_multiple_distinct_documents"] is True
+
+
+def test_coverage_still_selects_two_independent_documents_with_minimum_one() -> None:
+    groups = {
+        "doc_a": [Document(page_content="a", metadata={"retrieval_task_ids": ["r1"]})],
+        "doc_b": [Document(page_content="b", metadata={"retrieval_task_ids": ["r2"]})],
+        "noise": [Document(page_content="noise", metadata={"retrieval_task_ids": []})],
+    }
+    tasks = [
+        {"task_id": "r1", "requirement": "first", "slot": "general", "query": "a"},
+        {"task_id": "r2", "requirement": "second", "slot": "general", "query": "b"},
+    ]
+
+    selected = parse_coverage_document_ids(
+        '{"document_ids":["noise"]}',
+        groups,
+        tasks,
+        strategy="multi_document",
+        source_scope="multiple_sources",
+        budget=2,
+        minimum=1,
+    )
+
+    # hard minimum=1 不破坏真实 multi-source coverage：两个独立 task 各保护一篇
+    assert set(selected) == {"doc_a", "doc_b"}
+
+
 def test_follow_up_query_preserves_exact_question_identifiers() -> None:
     query = preserve_query_identifiers(
         "fanout planner configuration setting",
@@ -754,29 +960,6 @@ def test_parse_document_ids_filters_unknown_and_fills_minimum() -> None:
         minimum=2,
     )
     assert selected == ["b", "a"]
-
-
-def test_expand_selected_documents_adds_missing_parent_sections() -> None:
-    description = Document(
-        page_content="description",
-        metadata={"dsid": "a", "chunk_id": "a::description::0"},
-    )
-    discussion = Document(
-        page_content="answer in discussion",
-        metadata={"dsid": "a", "chunk_id": "a::discussion::0"},
-    )
-    store = build_parent_document_store([description, discussion])
-    selected = expand_selected_documents(
-        ["a"],
-        {"a": [description]},
-        parent_documents=store,
-        expanded_documents=1,
-        max_parent_chunks=8,
-    )
-    assert [document.page_content for document in selected] == [
-        "description",
-        "answer in discussion",
-    ]
 
 
 def test_evidence_route_is_bounded() -> None:
@@ -822,7 +1005,7 @@ def test_langchain_components_run_inside_unified_langgraph() -> None:
         responses=[
             '{"strategy":"single","queries":[],"document_budget":1,"requirements":["limit"]}',
             '{"document_ids":["a"]}',
-            '{"sufficient":true,"relevant_chunk_ids":["a::description::0"],"missing_evidence":[],"follow_up_queries":[]}',
+            '{"status":"SUFFICIENT","relevant_chunk_ids":["a::description::0"],"missing_evidence":[],"follow_up_queries":[]}',
             "The limit is 10 MiB.",
         ]
     )
@@ -830,12 +1013,15 @@ def test_langchain_components_run_inside_unified_langgraph() -> None:
         retriever,
         llm,
         build_parent_document_store(retriever.invoke("seed")),
-        {
-            "max_queries": 5,
-            "max_documents": 10,
-            "candidate_documents": 10,
-            "max_retrieval_rounds": 2,
-        },
+        _graph_config(
+            retrieval={
+                "max_queries": 5,
+                "max_documents": 10,
+                "candidate_documents": 10,
+                "max_retrieval_rounds": 2,
+            },
+            features={"answer_repair": True, "evidence_followup": True},
+        ),
     )
 
     state = graph.invoke({"question": "What is the upload limit?"})
@@ -870,7 +1056,7 @@ def test_graph_repairs_answer_that_conflicts_with_sufficient_evidence() -> None:
             '{"strategy":"single","source_scope":"single_source",'
             '"requirements":["null and omission behavior"]}',
             '{"document_ids":["a"]}',
-            '{"sufficient":true,"relevant_chunk_ids":["a::discussion::0"],'
+            '{"status":"SUFFICIENT","relevant_chunk_ids":["a::discussion::0"],'
             '"missing_evidence":[],"follow_up_queries":[]}',
             "The provided context does not specify omission behavior.",
             "Null and omission are both unset and fall back to model defaults.",
@@ -880,7 +1066,14 @@ def test_graph_repairs_answer_that_conflicts_with_sufficient_evidence() -> None:
         retriever,
         llm,
         build_parent_document_store(retriever.invoke("seed")),
-        {"max_queries": 5, "max_documents": 10, "candidate_documents": 10},
+        _graph_config(
+            retrieval={
+                "max_queries": 5,
+                "max_documents": 10,
+                "candidate_documents": 10,
+            },
+            features={"answer_repair": True, "evidence_followup": True},
+        ),
     )
 
     state = graph.invoke({"question": "How do null and omission differ?"})
@@ -928,7 +1121,7 @@ def test_langgraph_expands_linked_entities_between_retrieval_and_rerank() -> Non
             '"query":"ENG-1234 rollout"}]}',
             '{"document_ids":["linked"],"coverage":['
             '{"task_id":"r1","document_ids":["linked"]}]}',
-            '{"sufficient":true,"relevant_chunk_ids":["linked::0"],'
+            '{"status":"SUFFICIENT","relevant_chunk_ids":["linked::0"],'
             '"missing_evidence":[],"follow_up_queries":[]}',
             "linked answer",
         ]
@@ -937,7 +1130,10 @@ def test_langgraph_expands_linked_entities_between_retrieval_and_rerank() -> Non
         retriever,
         llm,
         parents,
-        {"max_queries": 10, "candidate_documents": 10},
+        _graph_config(
+            retrieval={"max_queries": 10, "candidate_documents": 10},
+            features={"answer_repair": True, "evidence_followup": True},
+        ),
         entity_index=build_entity_link_index(parents),
     )
 
@@ -984,10 +1180,10 @@ def test_unified_graph_runs_bounded_follow_up_retrieval() -> None:
             '{"strategy":"semantic","queries":["alternate wording"],'
             '"document_budget":2,"requirements":["detail"]}',
             '{"document_ids":["a"]}',
-            '{"sufficient":false,"relevant_chunk_ids":["a::description::0"],'
+            '{"status":"INSUFFICIENT","relevant_chunk_ids":["a::description::0"],'
             '"missing_evidence":["detail"],"follow_up_queries":["follow up detail"]}',
             '{"document_ids":["b","a"]}',
-            '{"sufficient":true,"relevant_chunk_ids":["b::description::0"],'
+            '{"status":"SUFFICIENT","relevant_chunk_ids":["b::description::0"],'
             '"missing_evidence":[],"follow_up_queries":[]}',
             "combined answer",
         ]
@@ -996,12 +1192,15 @@ def test_unified_graph_runs_bounded_follow_up_retrieval() -> None:
         retriever,
         llm,
         parent_documents,
-        {
-            "max_queries": 5,
-            "max_documents": 10,
-            "candidate_documents": 10,
-            "max_retrieval_rounds": 2,
-        },
+        _graph_config(
+            retrieval={
+                "max_queries": 5,
+                "max_documents": 10,
+                "candidate_documents": 10,
+                "max_retrieval_rounds": 2,
+            },
+            features={"answer_repair": True, "evidence_followup": True},
+        ),
     )
 
     state = graph.invoke({"question": "original"})
@@ -1011,6 +1210,51 @@ def test_unified_graph_runs_bounded_follow_up_retrieval() -> None:
     assert state["executed_queries"] == [
         "original",
         "alternate wording",
+        "original",
         "follow up detail",
     ]
     assert state["document_ids"] == ["b", "a"]
+
+
+def test_extract_relevant_window_prefers_mid_chunk_evidence() -> None:
+    header = (
+        "title: some-change\n"
+        "section: description\n"
+        "repo: redwood\n"
+        "labels: observability, tracing\n"
+        "\n"
+        "Section: description\n"
+        "Chunk: 0\n"
+        "\n"
+        "description:\n"
+    )
+    body = (
+        "Motivation: this change improves tracing broadly and touches many "
+        "observability surfaces across the runtime. "
+        "The exact answer: the baseline token cost is computed using a rolling "
+        "median of the first 32 tokens for the route/model combo. "
+        "Other paragraphs only mention unrelated details and generic observability "
+        "notes without the requested computation method."
+    )
+    content = header + body
+
+    window = extract_relevant_window(
+        content,
+        question="How is the baseline token cost computed for the metric?",
+        requirements=["baseline token cost computation"],
+        chunk_chars=300,
+    )
+
+    assert "rolling median of the first 32 tokens" in window
+    assert "title: some-change" not in window
+
+
+def test_extract_relevant_window_keeps_short_content() -> None:
+    content = "short chunk without a query marker"
+    window = extract_relevant_window(
+        content,
+        question="How is the baseline token cost computed?",
+        requirements=[],
+        chunk_chars=300,
+    )
+    assert window == content

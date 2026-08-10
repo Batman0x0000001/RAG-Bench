@@ -6,7 +6,7 @@ from langchain_core.documents import Document
 
 
 class RagState(TypedDict, total=False):
-    """Stage 26 工作流在 LangGraph 节点之间传递的状态。"""
+    """R49c2 主工作流在 LangGraph 节点之间传递的状态。"""
 
     question: str
     plan: dict[str, Any]

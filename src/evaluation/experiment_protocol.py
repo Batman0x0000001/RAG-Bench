@@ -12,11 +12,10 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from src.evaluation.benchmark_report import load_jsonl, matches_source_type, write_jsonl
-from src.evaluation.experiment_config import DatasetSpec
 
 
 BLIND_QUESTION_FIELDS = ("question_id", "question", "question_type", "source_types")
-TRACE_SCHEMA_VERSION = 2
+REPRODUCIBLE_SOURCE_DIRS = ("src", "scripts", "configs", "tests")
 
 
 def sha256_file(path: str | Path) -> str:
@@ -31,43 +30,61 @@ def sha256_text(text: str) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
-def prepare_blind_dataset(
-    questions_file: str | Path,
-    dataset: DatasetSpec,
-) -> dict[str, Any]:
-    """生成不含 Gold 的运行文件；冻结集已存在时禁止静默改写。"""
+def sha256_tree(path: str | Path) -> str | None:
+    """对目录内文件名和内容做稳定哈希；目录不存在时返回 None。"""
+    root = Path(path)
+    if not root.exists():
+        return None
+    digest = hashlib.sha256()
+    for file in sorted(item for item in root.rglob("*") if item.is_file()):
+        if any(part in {"__pycache__", ".pytest_cache", ".pytest_tmp"} for part in file.parts):
+            continue
+        relative = file.relative_to(root).as_posix()
+        digest.update(relative.encode("utf-8"))
+        digest.update(b"\0")
+        digest.update(bytes.fromhex(sha256_file(file)))
+    return digest.hexdigest()
+
+
+def source_tree_sha256(project_root: str | Path) -> str:
+    root = Path(project_root)
+    digest = hashlib.sha256()
+    for directory in REPRODUCIBLE_SOURCE_DIRS:
+        tree_hash = sha256_tree(root / directory) or "missing"
+        digest.update(f"{directory}:{tree_hash}\n".encode("utf-8"))
+    return digest.hexdigest()
+
+
+def prepare_blind_dataset(config: dict[str, Any]) -> dict[str, Any]:
+    """根据唯一 GitHub N39 配置生成不含 Gold 的问题文件。"""
+    data = config["data"]
     selected = [
         row
-        for row in load_jsonl(questions_file)
-        if matches_source_type(row, dataset.source_type)
+        for row in load_jsonl(data["gold_questions_file"])
+        if matches_source_type(row, data["source_type"])
     ]
-    if len(selected) != dataset.expected_questions:
+    if len(selected) != data["expected_questions"]:
         raise ValueError(
-            f"{dataset.name} expected {dataset.expected_questions} questions, "
+            f"{data['name']} expected {data['expected_questions']} questions, "
             f"found {len(selected)}"
         )
     blind_rows = [
         {field: row.get(field) for field in BLIND_QUESTION_FIELDS if field in row}
         for row in selected
     ]
-    blind_path = Path(dataset.blind_questions_file)
+    blind_path = Path(data["questions_file"])
     serialized = "".join(
         json.dumps(row, ensure_ascii=False) + "\n" for row in blind_rows
     )
-    if blind_path.exists() and blind_path.read_text(encoding="utf-8") != serialized:
-        if dataset.role == "frozen_test":
-            raise RuntimeError(
-                f"Frozen dataset {dataset.name} already exists with different content"
-            )
-    else:
+    if not blind_path.exists() or blind_path.read_text(encoding="utf-8") != serialized:
         blind_path.parent.mkdir(parents=True, exist_ok=True)
         blind_path.write_text(serialized, encoding="utf-8")
 
     manifest = {
         "schema_version": 1,
-        "dataset": dataset.name,
-        "role": dataset.role,
-        "source_type": dataset.source_type,
+        "dataset": data["name"],
+        "role": "development",
+        "source_type": data["source_type"],
         "question_count": len(blind_rows),
         "blind_questions_file": str(blind_path),
         "blind_questions_sha256": sha256_file(blind_path),
@@ -105,6 +122,55 @@ def _git_commit(project_root: Path) -> str | None:
         return None
 
 
+def _git_state(project_root: Path) -> dict[str, Any]:
+    paths = list(REPRODUCIBLE_SOURCE_DIRS)
+    try:
+        status = subprocess.run(
+            ["git", "status", "--porcelain", "--", *paths],
+            cwd=project_root,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout
+        diff = subprocess.run(
+            ["git", "diff", "HEAD", "--", *paths],
+            cwd=project_root,
+            check=True,
+            capture_output=True,
+            text=False,
+        ).stdout
+    except (OSError, subprocess.CalledProcessError):
+        return {"dirty": None, "status": None, "diff_sha256": None}
+    return {
+        "dirty": bool(status.strip()),
+        "status": status.splitlines(),
+        "diff_sha256": hashlib.sha256(diff).hexdigest(),
+    }
+
+
+def _external_git_commit(path: Path) -> str | None:
+    if not path.exists():
+        return None
+    try:
+        result = subprocess.run(
+            [
+                "git",
+                "-c",
+                f"safe.directory={path.as_posix()}",
+                "-C",
+                str(path),
+                "rev-parse",
+                "HEAD",
+            ],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        return result.stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
 def build_run_manifest(
     config: dict[str, Any],
     *,
@@ -123,18 +189,42 @@ def build_run_manifest(
         if path and (root / path).exists()
     }
     packages = {}
-    for package in ("langchain", "langchain-core", "langgraph", "qdrant-client"):
+    for package in (
+        "langchain",
+        "langchain-core",
+        "langgraph",
+        "qdrant-client",
+        "sentence-transformers",
+        "torch",
+    ):
         try:
             packages[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
             packages[package] = None
     safe_config = _redact_secrets(config)
+    cross_encoder = config.get("cross_encoder", {})
+    model_path_value = str(cross_encoder.get("model_path") or "")
+    model_path = Path(model_path_value) if model_path_value else None
+    git_state = _git_state(root)
+    cuda: dict[str, Any] = {"available": None, "runtime": None}
+    try:
+        import torch
+
+        cuda = {
+            "available": bool(torch.cuda.is_available()),
+            "runtime": getattr(torch.version, "cuda", None),
+        }
+    except ImportError:
+        pass
     return {
-        "schema_version": 1,
+        "schema_version": 2,
         "created_at_utc": datetime.now(timezone.utc).isoformat(),
         "git_commit": _git_commit(root),
+        "git": git_state,
+        "source_tree_sha256": source_tree_sha256(root),
         "python_version": sys.version.split()[0],
         "packages": packages,
+        "cuda": cuda,
         "config": safe_config,
         "config_sha256": sha256_text(
             json.dumps(safe_config, ensure_ascii=False, sort_keys=True)
@@ -143,6 +233,21 @@ def build_run_manifest(
         "prompt_hashes": {
             name: sha256_text(text) for name, text in sorted(prompt_texts.items())
         },
+        "cross_encoder_model": {
+            "model_id": cross_encoder.get("model_id"),
+            "path": str(model_path) if model_path is not None else None,
+            "tree_sha256": sha256_tree(model_path) if model_path is not None else None,
+            "expected_tree_sha256": cross_encoder.get("model_tree_sha256") or None,
+        },
+        "qdrant": {
+            "collection": config.get("qdrant", {}).get("collection"),
+            "vector_size": config.get("qdrant", {}).get("vector_size"),
+            "distance": config.get("qdrant", {}).get("distance"),
+        },
+        "official_evaluator_commit": _external_git_commit(
+            root / "external" / "EnterpriseRAG-Bench"
+        ),
+        "observed_model_ids": [],
     }
 
 
@@ -177,6 +282,48 @@ def build_question_metrics(
     input_tokens = sum(int(call.get("input_tokens", 0)) for call in calls)
     output_tokens = sum(int(call.get("output_tokens", 0)) for call in calls)
     node_events = state.get("node_metrics", [])
+    rerank_events = state.get("rerank_history", [])
+    verification_triggered = False
+    verification_group_calls = 0
+    verification_final_calls = 0
+    verification_search_candidates = 0
+    ce_scored_rounds = 0
+    ce_initial_scored_rounds = 0
+    ce_deep_scored_rounds = 0
+    ce_scored_documents = 0
+    ce_latency_ms = 0.0
+    ce_status_counts: dict[str, int] = {}
+    for event in rerank_events:
+        verification = event.get("verification")
+        if isinstance(verification, dict):
+            verification_triggered = (
+                verification_triggered
+                or bool(verification.get("verification_triggered"))
+            )
+            verification_group_calls += int(
+                verification.get("group_call_count", 0)
+            )
+            verification_final_calls += int(
+                verification.get("final_call_count", 0)
+            )
+            verification_search_candidates = max(
+                verification_search_candidates,
+                int(verification.get("search_candidate_count", 0)),
+            )
+        status = event.get("cross_encoder_status")
+        if status is None:
+            continue
+        ce_status_counts[str(status)] = ce_status_counts.get(str(status), 0) + 1
+        scored = int(event.get("cross_encoder_scored_count", 0) or 0)
+        ce_latency_ms += float(event.get("cross_encoder_latency_ms") or 0.0)
+        if scored <= 0:
+            continue
+        ce_scored_rounds += 1
+        if event.get("retrieval_mode") == "initial":
+            ce_initial_scored_rounds += 1
+        else:
+            ce_deep_scored_rounds += 1
+        ce_scored_documents += scored
     return {
         "schema_version": 1,
         "question_id": question_id,
@@ -195,6 +342,20 @@ def build_question_metrics(
         "evidence_status": state.get("evidence_status"),
         "judge_attempts": state.get("judge_attempts", []),
         "answer_repaired": bool(state.get("answer_repaired", False)),
+        "verification": {
+            "triggered": verification_triggered,
+            "group_call_count": verification_group_calls,
+            "final_call_count": verification_final_calls,
+            "search_candidate_count": verification_search_candidates,
+        },
+        "cross_encoder": {
+            "scored_rounds": ce_scored_rounds,
+            "initial_scored_rounds": ce_initial_scored_rounds,
+            "deep_scored_rounds": ce_deep_scored_rounds,
+            "scored_documents": ce_scored_documents,
+            "latency_ms": round(ce_latency_ms, 3),
+            "status_counts": ce_status_counts,
+        },
     }
 
 
@@ -260,6 +421,14 @@ def summarize_question_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
     judge_attempts = [
         attempt for row in rows for attempt in row.get("judge_attempts", [])
     ]
+    ce_status_counts: dict[str, int] = {}
+    for row in rows:
+        for status, count in row.get("cross_encoder", {}).get(
+            "status_counts", {}
+        ).items():
+            ce_status_counts[str(status)] = ce_status_counts.get(str(status), 0) + int(
+                count
+            )
     return {
         "question_count": len(rows),
         "duration_ms": {
@@ -285,6 +454,41 @@ def summarize_question_metrics(rows: list[dict[str, Any]]) -> dict[str, Any]:
                 row.get("evidence_status") == "UNKNOWN" for row in rows
             ),
         },
+        "verification": {
+            "triggered_questions": sum(
+                bool(row.get("verification", {}).get("triggered")) for row in rows
+            ),
+            "group_calls": sum(
+                int(row.get("verification", {}).get("group_call_count", 0))
+                for row in rows
+            ),
+            "final_calls": sum(
+                int(row.get("verification", {}).get("final_call_count", 0))
+                for row in rows
+            ),
+        },
+        "cross_encoder": {
+            "initial_scored_rounds": sum(
+                int(row.get("cross_encoder", {}).get("initial_scored_rounds", 0))
+                for row in rows
+            ),
+            "deep_scored_rounds": sum(
+                int(row.get("cross_encoder", {}).get("deep_scored_rounds", 0))
+                for row in rows
+            ),
+            "scored_documents": sum(
+                int(row.get("cross_encoder", {}).get("scored_documents", 0))
+                for row in rows
+            ),
+            "latency_ms_total": round(
+                sum(
+                    float(row.get("cross_encoder", {}).get("latency_ms", 0.0))
+                    for row in rows
+                ),
+                3,
+            ),
+            "status_counts": ce_status_counts,
+        },
     }
 
 
@@ -298,104 +502,6 @@ def write_question_metrics_outputs(
         json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
     )
     return summary
-
-
-_T_95 = {
-    1: 12.706,
-    2: 4.303,
-    3: 3.182,
-    4: 2.776,
-    5: 2.571,
-    6: 2.447,
-    7: 2.365,
-    8: 2.306,
-    9: 2.262,
-    10: 2.228,
-}
-
-
-def summarize_repetitions(values: Iterable[float]) -> dict[str, float]:
-    samples = [float(value) for value in values]
-    if not samples:
-        raise ValueError("At least one repetition is required")
-    mean = statistics.fmean(samples)
-    std = statistics.stdev(samples) if len(samples) > 1 else 0.0
-    if len(samples) == 1:
-        margin = 0.0
-    else:
-        critical = _T_95.get(len(samples) - 1, 1.96)
-        margin = critical * std / math.sqrt(len(samples))
-    return {
-        "count": len(samples),
-        "mean": round(mean, 4),
-        "std": round(std, 4),
-        "ci95_low": round(mean - margin, 4),
-        "ci95_high": round(mean + margin, 4),
-    }
-
-
-def aggregate_official_repetitions(
-    result_files: list[str | Path],
-) -> dict[str, Any]:
-    if len(result_files) < 3:
-        raise ValueError("The evaluation protocol requires at least three repetitions")
-    results = [json.loads(Path(path).read_text(encoding="utf-8-sig")) for path in result_files]
-    metric_names = (
-        "correctness_pct",
-        "completeness_pct",
-        "combined_score",
-        "document_recall_pct",
-        "invalid_extra_docs",
-    )
-    aggregate_names = {
-        "correctness_pct": "average_correctness_pct",
-        "completeness_pct": "average_completeness_pct",
-        "combined_score": "combined_correctness_completeness_score",
-        "document_recall_pct": "average_recall_pct",
-        "invalid_extra_docs": "average_invalid_extra_docs",
-    }
-    metric_values: dict[str, list[float]] = {name: [] for name in metric_names}
-    question_outcomes: dict[str, list[bool]] = {}
-    expected_question_ids: set[str] | None = None
-    for result in results:
-        questions = result.get("questions", [])
-        question_ids = {str(row["question_id"]) for row in questions}
-        if expected_question_ids is None:
-            expected_question_ids = question_ids
-        elif question_ids != expected_question_ids:
-            raise ValueError("All repetitions must contain the same question IDs")
-        aggregate = result.get("aggregate_stats", {})
-        for row in questions:
-            question_outcomes.setdefault(str(row["question_id"]), []).append(
-                bool(row.get("answer_correct", False))
-            )
-        for name in metric_names:
-            aggregate_value = aggregate.get(aggregate_names[name])
-            if aggregate_value is not None:
-                metric_values[name].append(float(aggregate_value))
-                continue
-            if name == "correctness_pct":
-                values = [100.0 if row.get("answer_correct") else 0.0 for row in questions]
-            elif name == "combined_score":
-                values = []
-            else:
-                values = [row.get(name) for row in questions if row.get(name) is not None]
-            if values:
-                metric_values[name].append(statistics.fmean(float(value) for value in values))
-    return {
-        "repetitions": len(results),
-        "metrics": {
-            name: summarize_repetitions(values)
-            for name, values in metric_values.items()
-            if values
-        },
-        "question_outcomes": question_outcomes,
-        "unstable_questions": sorted(
-            question_id
-            for question_id, outcomes in question_outcomes.items()
-            if len(set(outcomes)) > 1
-        ),
-    }
 
 
 def build_judge_confusion_matrix(

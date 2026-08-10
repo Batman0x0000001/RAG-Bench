@@ -1,0 +1,111 @@
+run_name: ${RUN_NAME:RAG_Bench}
+
+data:
+  name: github_dev
+  source_type: github
+  expected_questions: 39
+  archives_dir: data/raw/archives
+  documents_dir: data/raw/generated_data/sources
+  gold_questions_file: data/raw/questions.jsonl
+  questions_file: data/evaluation/github_dev/questions.blind.jsonl
+  manifest_file: data/processed/github_documents.jsonl
+
+qdrant:
+  url: ${QDRANT_URL:http://localhost:6333}
+  api_key: ${QDRANT_API_KEY:}
+  collection: ${QDRANT_COLLECTION:enterprise_rag_bench}
+  vector_size: ${EMBEDDING_VECTOR_SIZE:1024}
+  distance: Cosine
+
+embedding:
+  provider: openai_compatible
+  model: ${SILICONFLOW_EMBEDDING_MODEL:Qwen/Qwen3-Embedding-0.6B}
+  api_key: ${SILICONFLOW_API_KEY:}
+  base_url: ${SILICONFLOW_BASE_URL:https://api.siliconflow.com/v1}
+
+llm:
+  provider: anthropic_compatible
+  model: ${DEEPSEEK_MODEL:deepseek-chat}
+  api_key: ${DEEPSEEK_API_KEY:}
+  base_url: ${DEEPSEEK_ANTHROPIC_BASE_URL:https://api.deepseek.com/anthropic}
+  temperature: 0.0
+  max_tokens: 1024
+
+retrieval:
+  mode: rrf
+  fixed_document_budget: 4
+  dense_candidate_k: 40
+  bm25_candidate_k: 40
+  hybrid_candidate_k: 40
+  deep_dense_candidate_k: 200
+  deep_bm25_candidate_k: 200
+  deep_hybrid_candidate_k: 200
+  text_section_weight: 0.8
+  channel_rrf_k: 60
+  max_queries: 10
+  query_parallelism: 3
+  rrf_k: 60
+  candidate_documents: 32
+  candidate_archive_documents: 32
+  deep_candidate_documents: 150
+  deep_rerank_chunk_chars: 350
+  deep_rerank_pool_cap: 60
+  deep_rerank_rrf_keep: 20
+  reserved_documents_per_task: 2
+  completeness_candidate_documents: 48
+  completeness_candidate_archive_documents: 64
+  completeness_reserved_documents_per_task: 10
+  max_documents: 10
+  chunks_per_document: 2
+  rerank_chunk_chars: 800
+  fusion_guard_top_k: 6
+  fusion_guard_max_promotions: 2
+  fusion_guard_chunk_chars: 800
+  max_parent_chunks: 8
+  answer_context_max_chunks: 6
+  evidence_window_chars: null
+  max_follow_up_queries: 2
+  max_retrieval_rounds: 2
+  entity_max_document_frequency: 20
+  entity_seed_documents: 8
+  max_linked_documents: 8
+  entity_chunks_per_document: 1
+
+graph:
+  recursion_limit: 20
+
+experiment:
+  variant: main
+
+features:
+  adaptive_planning: true
+  llm_rerank: true
+  fusion_rank_guard: true
+  parent_expansion: true
+  evidence_followup: true
+  answer_repair: true
+
+cross_encoder:
+  enabled: true
+  model_path: ${CROSS_ENCODER_MODEL_PATH:}
+  model_id: BAAI/bge-reranker-v2-m3
+  model_tree_sha256: ${CROSS_ENCODER_MODEL_SHA256:}
+  device: cuda
+  batch_size: 32
+  predict_timeout_seconds: 120
+  score_deep_rounds_only: true
+  promote_deep_rounds_only: true
+  promote_top_k: 40
+  verify_trigger_top_k: 5
+  verify_search_top_k: 20
+  verify_group_size: 5
+  enrich_top_k: 10
+  enrich_max_chunks: 8
+  trace_top_k: 50
+
+pricing:
+  input_per_million: null
+  output_per_million: null
+
+output:
+  runs_dir: runs

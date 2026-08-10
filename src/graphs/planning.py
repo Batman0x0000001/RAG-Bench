@@ -3,7 +3,7 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from src.graphs.retrieval_policy import DEFAULT_RETRIEVAL_POLICIES, Strategy
+from src.graphs.retrieval_policy import DEFAULT_RETRIEVAL_POLICIES
 
 
 PLAN_PROMPT = """You plan retrieval for an enterprise RAG system.
@@ -23,6 +23,11 @@ or disabled states of the same parameter or feature also remain single_source. U
 multiple_sources only when independent projects, artifacts, incidents, versions, SDKs,
 or linked records must each supply evidence.
 
+Do not infer the number of required documents from the number of requirements. A single
+PR or change often covers many facts (limits, names, schedules, flags, old/new behavior),
+so requires_multiple_distinct_documents must be false unless independent projects,
+versions, SDKs, artifacts, incidents, or contradictory sources must EACH supply evidence.
+
 Create one retrieval task per independent evidence requirement. Preserve exact names,
 numbers, API terms, quoted phrases, SDKs, repositories, tickets, and named entities.
 For conflicting questions, create separate previous and current slots. For exhaustive
@@ -31,6 +36,7 @@ group. Do not answer the question.
 
 Return JSON only:
 {{"strategy":"multi_document","source_scope":"multiple_sources","document_budget":6,
+"requires_multiple_distinct_documents":false,
 "requirements":["fact that the final answer must cover"],
 "retrieval_tasks":[{{"requirement":"...","slot":"general",
 "query":"focused search query"}}]}}
@@ -153,6 +159,9 @@ def normalize_plan(
     elif source_scope == "single_source" and strategy == "multi_document":
         strategy = "single"
     policy = DEFAULT_RETRIEVAL_POLICIES[strategy]
+    requires_multiple = bool(
+        payload.get("requires_multiple_distinct_documents", False)
+    )
 
     raw_budget = payload.get("document_budget", policy.document_budget)
     try:
@@ -250,12 +259,22 @@ def normalize_plan(
             }
         ]
         budget = 1
+    if strategy == "conflicting":
+        minimum = 2
+    elif strategy == "completeness":
+        minimum = policy.minimum_documents
+    else:
+        # single / semantic / multi_document：minimum 只作为硬下限，
+        # 不再受 LLM 偶发的 requires_multiple 影响（qst_0232 翻转来源）。
+        # 实际需要几篇由 parse_coverage_document_ids 按 coverage 决定。
+        minimum = 1
     return {
         "strategy": strategy,
         "source_scope": source_scope,
         "queries": [task["query"] for task in tasks],
         "retrieval_tasks": tasks,
         "document_budget": budget,
-        "minimum_documents": min(policy.minimum_documents, budget),
+        "minimum_documents": min(minimum, budget),
+        "requires_multiple_distinct_documents": requires_multiple,
         "requirements": requirements,
     }

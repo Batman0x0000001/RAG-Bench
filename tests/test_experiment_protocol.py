@@ -3,24 +3,21 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-import pytest
+from scripts.run_benchmark import benchmark_prompt_texts
 
 from src.evaluation.experiment_protocol import (
-    aggregate_official_repetitions,
     build_question_metrics,
     build_judge_confusion_matrix,
     build_recall_funnel,
     build_run_manifest,
     prepare_blind_dataset,
     summarize_question_metrics,
-    summarize_repetitions,
 )
 from src.evaluation.experiment_config import (
     ABLATION_VARIANTS,
-    DatasetSpec,
     apply_experiment_variant,
-    changed_variant_paths,
 )
+from src.utils.config import load_config
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -52,19 +49,18 @@ def test_blind_dataset_excludes_all_gold_fields(tmp_path: Path) -> None:
             },
         ],
     )
-    blind_file = tmp_path / "frozen" / "questions.blind.jsonl"
-    dataset = DatasetSpec(
-        name="test_frozen",
-        source_type="confluence",
-        expected_questions=1,
-        role="frozen_test",
-        blind_questions_file=str(blind_file),
-        gold_questions_file=str(questions),
-        manifest_file="unused.jsonl",
-        qdrant_collection="unused",
-    )
+    blind_file = tmp_path / "questions.blind.jsonl"
+    config = {
+        "data": {
+            "name": "github_dev",
+            "source_type": "confluence",
+            "expected_questions": 1,
+            "gold_questions_file": str(questions),
+            "questions_file": str(blind_file),
+        }
+    }
 
-    manifest = prepare_blind_dataset(questions, dataset)
+    manifest = prepare_blind_dataset(config)
     blind = json.loads(blind_file.read_text(encoding="utf-8"))
 
     assert blind == {
@@ -76,60 +72,31 @@ def test_blind_dataset_excludes_all_gold_fields(tmp_path: Path) -> None:
     assert manifest["gold_is_excluded"] is True
 
 
-def test_frozen_dataset_cannot_be_silently_replaced(tmp_path: Path) -> None:
-    questions = tmp_path / "questions.jsonl"
-    _write_jsonl(
-        questions,
-        [{"question_id": "q1", "question": "one", "source_types": ["confluence"]}],
-    )
-    dataset = DatasetSpec(
-        "frozen",
-        "confluence",
-        1,
-        "frozen_test",
-        str(tmp_path / "blind.jsonl"),
-        str(questions),
-        "unused",
-        "unused",
-    )
-    prepare_blind_dataset(questions, dataset)
-    _write_jsonl(
-        questions,
-        [{"question_id": "q1", "question": "changed", "source_types": ["confluence"]}],
-    )
-
-    with pytest.raises(RuntimeError, match="different content"):
-        prepare_blind_dataset(questions, dataset)
-
-
 def test_every_registered_ablation_changes_at_most_one_factor() -> None:
-    for name in ABLATION_VARIANTS:
-        changed = changed_variant_paths(name)
-        if name in {"p0_full", "hybrid_rrf"}:
-            assert changed == set()
+    for name, overrides in ABLATION_VARIANTS.items():
+        if name == "main":
+            assert overrides == {}
         else:
-            assert len(changed) == 1
+            assert len(overrides) == 1
 
 
 def test_variant_application_does_not_mutate_base_config() -> None:
-    base = {"retrieval": {}, "features": {}}
+    base = load_config()
     changed = apply_experiment_variant(base, "no_rerank")
 
-    assert base == {"retrieval": {}, "features": {}}
+    assert base["features"]["llm_rerank"] is True
     assert changed["features"]["llm_rerank"] is False
     assert changed["retrieval"]["mode"] == "rrf"
 
 
-def test_guarded_rerank_changes_only_the_guard_switch() -> None:
-    base = {"retrieval": {}, "features": {}}
+def test_no_fusion_guard_changes_only_the_guard_switch() -> None:
+    base = load_config()
 
-    changed = apply_experiment_variant(base, "guarded_rerank")
+    changed = apply_experiment_variant(base, "no_fusion_guard")
 
-    assert changed_variant_paths("guarded_rerank") == {
-        "features.fusion_rank_guard"
-    }
+    assert ABLATION_VARIANTS["no_fusion_guard"] == {"features.fusion_rank_guard": False}
     assert changed["features"]["llm_rerank"] is True
-    assert changed["features"]["fusion_rank_guard"] is True
+    assert changed["features"]["fusion_rank_guard"] is False
 
 
 def test_run_manifest_redacts_secrets_and_hashes_inputs(tmp_path: Path) -> None:
@@ -149,9 +116,19 @@ def test_run_manifest_redacts_secrets_and_hashes_inputs(tmp_path: Path) -> None:
     second = build_run_manifest(config, project_root=tmp_path, prompt_texts={"p": "same"})
 
     assert first["config"]["llm"]["api_key"] == "<redacted>"
+    assert first["schema_version"] == 2
     assert first["config_sha256"] == second["config_sha256"]
     assert first["prompt_hashes"] == second["prompt_hashes"]
     assert first["file_hashes"] == second["file_hashes"]
+
+
+def test_manifest_prompt_set_includes_both_verify_prompts() -> None:
+    prompts = benchmark_prompt_texts()
+
+    assert prompts["rerank_verify_version"] == "r49c2-reconstructed-v1"
+    assert "rerank_verify_group" in prompts
+    assert "rerank_verify_final" in prompts
+    assert "evidence_repair" in prompts
 
 
 def test_question_metrics_keep_unknown_cost_as_null() -> None:
@@ -171,45 +148,68 @@ def test_question_metrics_keep_unknown_cost_as_null() -> None:
     assert summarize_question_metrics([row])["duration_ms"]["p95"] == 12.5
 
 
-def test_repetition_summary_reports_mean_std_and_ci() -> None:
-    summary = summarize_repetitions([80.0, 82.0, 84.0])
+def test_question_metrics_aggregate_ce_and_verification_events() -> None:
+    state = {
+        "model_calls": [],
+        "node_metrics": [],
+        "retrieval_round": 2,
+        "evidence_status": "SUFFICIENT",
+        "judge_attempts": [],
+        "answer_repaired": False,
+        "rerank_history": [
+            {
+                "retrieval_mode": "initial",
+                "cross_encoder_status": "skipped_initial_round",
+                "cross_encoder_scored_count": 0,
+                "cross_encoder_latency_ms": 0.0,
+                "verification": {"verification_triggered": False},
+            },
+            {
+                "retrieval_mode": "deep",
+                "cross_encoder_status": "success",
+                "cross_encoder_scored_count": 150,
+                "cross_encoder_latency_ms": 3500.0,
+                "verification": {
+                    "verification_triggered": True,
+                    "group_call_count": 4,
+                    "final_call_count": 1,
+                    "search_candidate_count": 20,
+                },
+            },
+            {
+                "retrieval_mode": "deep",
+                "cross_encoder_status": "success",
+                "cross_encoder_scored_count": 80,
+                "cross_encoder_latency_ms": 4200.0,
+                "verification": {"verification_triggered": False},
+            },
+        ],
+    }
 
-    assert summary["count"] == 3
-    assert summary["mean"] == 82.0
-    assert summary["std"] == 2.0
-    assert summary["ci95_low"] < 82.0 < summary["ci95_high"]
+    row = build_question_metrics("q1", state, {})
 
+    assert row["cross_encoder"]["initial_scored_rounds"] == 0
+    assert row["cross_encoder"]["deep_scored_rounds"] == 2
+    assert row["cross_encoder"]["scored_documents"] == 230
+    assert row["cross_encoder"]["status_counts"] == {
+        "skipped_initial_round": 1,
+        "success": 2,
+    }
+    assert row["verification"]["triggered"] is True
+    assert row["verification"]["group_call_count"] == 4
+    assert row["verification"]["final_call_count"] == 1
+    assert row["verification"]["search_candidate_count"] == 20
 
-def test_official_aggregation_requires_three_runs_and_tracks_flips(tmp_path: Path) -> None:
-    paths = []
-    outcomes = (True, False, True)
-    for index, outcome in enumerate(outcomes):
-        path = tmp_path / f"result-{index}.json"
-        path.write_text(
-            json.dumps(
-                {
-                    "questions": [
-                        {
-                            "question_id": "q1",
-                            "answer_correct": outcome,
-                            "correctness_pct": 100.0 if outcome else 0.0,
-                            "completeness_pct": 100.0,
-                            "document_recall_pct": 100.0,
-                            "invalid_extra_docs": 0,
-                        }
-                    ]
-                }
-            ),
-            encoding="utf-8",
-        )
-        paths.append(path)
-
-    with pytest.raises(ValueError, match="three repetitions"):
-        aggregate_official_repetitions(paths[:2])
-    report = aggregate_official_repetitions(paths)
-
-    assert report["unstable_questions"] == ["q1"]
-    assert report["metrics"]["correctness_pct"]["count"] == 3
+    summary = summarize_question_metrics([row])
+    assert summary["verification"]["triggered_questions"] == 1
+    assert summary["verification"]["group_calls"] == 4
+    assert summary["cross_encoder"]["initial_scored_rounds"] == 0
+    assert summary["cross_encoder"]["deep_scored_rounds"] == 2
+    assert summary["cross_encoder"]["scored_documents"] == 230
+    assert summary["cross_encoder"]["status_counts"] == {
+        "skipped_initial_round": 1,
+        "success": 2,
+    }
 
 
 def test_recall_funnel_supports_multi_gold_and_rerank_attribution() -> None:
