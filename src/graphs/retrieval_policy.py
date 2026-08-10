@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from typing import Any, Literal
+from typing import Literal
 
+from src.config import RetrievalConfig
 
 Strategy = Literal[
     "single",
@@ -41,27 +42,19 @@ DEFAULT_RETRIEVAL_POLICIES: dict[Strategy, RetrievalPolicy] = {
 }
 
 
-def build_retrieval_policies(config: dict[str, Any]) -> dict[Strategy, RetrievalPolicy]:
+def build_retrieval_policies(config: RetrievalConfig) -> dict[Strategy, RetrievalPolicy]:
     policies = dict(DEFAULT_RETRIEVAL_POLICIES)
     shared = {
-        "candidate_documents": int(config.get("candidate_documents", 24)),
-        "candidate_archive_documents": int(
-            config.get("candidate_archive_documents", 32)
-        ),
-        "reserved_documents_per_task": int(
-            config.get("reserved_documents_per_task", 2)
-        ),
+        "candidate_documents": config.candidate_documents,
+        "candidate_archive_documents": config.candidate_archive_documents,
+        "reserved_documents_per_task": config.reserved_documents_per_task,
     }
     for strategy in ("single", "semantic", "multi_document", "conflicting"):
         policies[strategy] = replace(policies[strategy], **shared)
     policies["completeness"] = replace(
         policies["completeness"],
-        candidate_documents=int(config.get("completeness_candidate_documents", 48)),
-        candidate_archive_documents=int(
-            config.get("completeness_candidate_archive_documents", 64)
-        ),
-        reserved_documents_per_task=int(
-            config.get("completeness_reserved_documents_per_task", 10)
-        ),
+        candidate_documents=config.completeness_candidate_documents,
+        candidate_archive_documents=config.completeness_candidate_archive_documents,
+        reserved_documents_per_task=config.completeness_reserved_documents_per_task,
     )
     return policies

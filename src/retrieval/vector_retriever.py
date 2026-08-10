@@ -9,6 +9,7 @@ from langchain_core.retrievers import BaseRetriever
 from langchain_qdrant import QdrantVectorStore
 from qdrant_client import QdrantClient
 
+from src.config import QdrantConfig
 from src.retrieval.lexical_retriever import build_bm25_retriever
 
 
@@ -224,25 +225,24 @@ def build_parent_document_store(
     return dict(store)
 
 
-def build_qdrant_client(config: dict[str, Any]) -> QdrantClient:
-    api_key = config.get("api_key") or None
-    return QdrantClient(url=config["url"], api_key=api_key)
+def build_qdrant_client(config: QdrantConfig) -> QdrantClient:
+    return QdrantClient(url=config.url, api_key=config.api_key or None)
 
 
 def build_vector_store(
-    qdrant_config: dict[str, Any],
+    qdrant_config: QdrantConfig,
     embeddings: Embeddings,
 ) -> QdrantVectorStore:
     client = build_qdrant_client(qdrant_config)
     return QdrantVectorStore(
         client=client,
-        collection_name=qdrant_config["collection"],
+        collection_name=qdrant_config.collection,
         embedding=embeddings,
     )
 
 
 def build_candidate_retriever(
-    qdrant_config: dict[str, Any],
+    qdrant_config: QdrantConfig,
     embeddings: Embeddings,
     candidate_k: int = 30,
 ) -> BaseRetriever:
@@ -253,7 +253,7 @@ def build_candidate_retriever(
 
 
 def build_hybrid_candidate_retriever(
-    qdrant_config: dict[str, Any],
+    qdrant_config: QdrantConfig,
     embeddings: Embeddings,
     documents: list[Document],
     dense_k: int = 30,

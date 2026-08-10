@@ -3,8 +3,12 @@ from __future__ import annotations
 import re
 from typing import Any
 
-from src.graphs.retrieval_policy import DEFAULT_RETRIEVAL_POLICIES
+from langchain_core.language_models import BaseChatModel
 
+from src.graphs.node_utils import _json_object
+from src.graphs.retrieval_policy import DEFAULT_RETRIEVAL_POLICIES
+from src.graphs.state import RagState
+from src.observability.telemetry import invoke_text_model
 
 PLAN_PROMPT = """You plan retrieval for an enterprise RAG system.
 Classify the question as one strategy: single, semantic, multi_document,
@@ -278,3 +282,67 @@ def normalize_plan(
         "requires_multiple_distinct_documents": requires_multiple,
         "requirements": requirements,
     }
+def plan_question_node(
+    llm: BaseChatModel,
+    max_queries: int,
+    max_documents: int,
+    *,
+    adaptive: bool = True,
+    fixed_document_budget: int = 4,
+):
+    def _node(state: RagState) -> RagState:
+        if adaptive:
+            response, model_calls = invoke_text_model(
+                llm,
+                PLAN_PROMPT.format(question=state["question"]),
+                node="plan_question",
+                state=state,
+            )
+            plan = normalize_plan(
+                _json_object(response),
+                state["question"],
+                max_queries=max_queries,
+                max_documents=max_documents,
+            )
+        else:
+            budget = max(1, min(fixed_document_budget, max_documents))
+            task = {
+                "task_id": "r1",
+                "requirement": state["question"],
+                "slot": "general",
+                "query": state["question"],
+            }
+            plan = {
+                "strategy": "semantic",
+                "source_scope": "single_source",
+                "queries": [state["question"]],
+                "retrieval_tasks": [task],
+                "document_budget": budget,
+                "minimum_documents": 1,
+                "requirements": [state["question"]],
+            }
+            model_calls = list(state.get("model_calls", []))
+        return {
+            **state,
+            "plan": plan,
+            "pending_queries": plan["queries"],
+            "pending_tasks": plan["retrieval_tasks"],
+            "executed_queries": [],
+            "executed_tasks": [],
+            "query_results": [],
+            "base_query_results": [],
+            "result_tasks": [],
+            "entity_expansions": [],
+            "candidate_archive": {},
+            "retrieval_round": 0,
+            "rerank_history": [],
+            "fusion_guard_history": [],
+            "retrieval_stage_history": [],
+            "parent_expansion_history": [],
+            "guard_documents": [],
+            "guard_parent_documents": [],
+            "model_calls": model_calls,
+            "node_metrics": [],
+        }
+
+    return _node

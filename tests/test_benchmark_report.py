@@ -3,12 +3,12 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from scripts.run_benchmark import iter_questions
 from src.evaluation.benchmark_report import (
     build_failed_questions,
     build_supplementary_metrics,
     write_question_subset,
 )
+from src.runtime.benchmark import iter_questions
 
 
 def test_benchmark_question_iterator_filters_question_type(tmp_path: Path) -> None:

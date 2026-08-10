@@ -5,7 +5,6 @@ from collections import defaultdict
 
 from langchain_core.documents import Document
 
-
 ENTITY_PATTERN = re.compile(
     r"\b(?:[A-Z][A-Z0-9]{1,11}-\d{2,}|[Pp][Rr][-_ ]?#?\d{2,})\b",
 )

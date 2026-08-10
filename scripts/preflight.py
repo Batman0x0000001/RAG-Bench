@@ -4,8 +4,8 @@ import argparse
 import json
 from pathlib import Path
 
+from src.config import load_config
 from src.evaluation.certification import build_preflight_report
-from src.utils.config import load_config
 
 
 def main() -> None:

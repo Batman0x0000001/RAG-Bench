@@ -5,7 +5,7 @@ import json
 from pathlib import Path
 
 from src.evaluation.benchmark_report import load_jsonl
-from src.evaluation.experiment_protocol import build_judge_confusion_matrix
+from src.evaluation.diagnostics import build_judge_confusion_matrix
 
 
 def main() -> None:

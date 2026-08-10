@@ -7,15 +7,15 @@ from typing import Any
 
 from qdrant_client import QdrantClient
 
+from src.config import AppConfig
 from src.evaluation.benchmark_report import load_jsonl
-from src.evaluation.experiment_protocol import (
+from src.evaluation.reproducibility import (
     _external_git_commit,
     _git_state,
     sha256_file,
     sha256_tree,
     source_tree_sha256,
 )
-
 
 REQUIRED_PACKAGE_VERSIONS = {
     "langchain": "1.3.12",
@@ -34,7 +34,7 @@ def _project_file(root: Path, value: str | Path) -> Path:
 
 
 def build_preflight_report(
-    config: dict[str, Any],
+    config: AppConfig,
     *,
     project_root: str | Path,
     require_clean: bool = True,
@@ -57,9 +57,9 @@ def build_preflight_report(
     if require_clean and git.get("dirty") is not False:
         failures.append("tracked certification paths are dirty")
 
-    data = config.get("data", {})
-    questions_path = _project_file(root, data.get("questions_file", ""))
-    documents_path = _project_file(root, data.get("manifest_file", ""))
+    data = config.data
+    questions_path = _project_file(root, data.questions_file)
+    documents_path = _project_file(root, data.manifest_file)
     question_rows: list[dict[str, Any]] = []
     document_count = 0
     for label, path in (("questions", questions_path), ("documents", documents_path)):
@@ -68,14 +68,14 @@ def build_preflight_report(
     if questions_path.is_file():
         question_rows = load_jsonl(questions_path)
         question_ids = [str(row.get("question_id") or "") for row in question_rows]
-        expected_questions = int(data.get("expected_questions", 0))
+        expected_questions = data.expected_questions
         if (
             len(question_ids) != expected_questions
             or len(set(question_ids)) != expected_questions
             or "" in question_ids
         ):
             failures.append(
-                f"{data.get('name', 'configured')} blind questions must contain "
+                f"{data.name} blind questions must contain "
                 f"{expected_questions} unique IDs"
             )
         forbidden = {"gold_answer", "expected_doc_ids"}
@@ -85,11 +85,11 @@ def build_preflight_report(
         with documents_path.open("r", encoding="utf-8") as file:
             document_count = sum(bool(line.strip()) for line in file)
 
-    cross_encoder = config.get("cross_encoder", {})
-    model_value = str(cross_encoder.get("model_path") or "")
+    cross_encoder = config.cross_encoder
+    model_value = cross_encoder.model_path
     model_path = Path(model_value) if model_value else None
     actual_model_hash = sha256_tree(model_path) if model_path else None
-    expected_model_hash = str(cross_encoder.get("model_tree_sha256") or "")
+    expected_model_hash = cross_encoder.model_tree_sha256
     if model_path is None or not model_path.is_dir():
         failures.append("CROSS_ENCODER_MODEL_PATH does not point to a model directory")
     if not expected_model_hash:
@@ -99,13 +99,13 @@ def build_preflight_report(
 
     qdrant_report: dict[str, Any] = {"checked": check_qdrant}
     if check_qdrant:
-        qdrant = config.get("qdrant", {})
+        qdrant = config.qdrant
         try:
             client = QdrantClient(
-                url=qdrant["url"], api_key=qdrant.get("api_key") or None
+                url=qdrant.url, api_key=qdrant.api_key or None
             )
-            collection = client.get_collection(qdrant["collection"])
-            count = client.count(qdrant["collection"], exact=True).count
+            collection = client.get_collection(qdrant.collection)
+            count = client.count(qdrant.collection, exact=True).count
             vectors = collection.config.params.vectors
             vector_size = getattr(vectors, "size", None)
             distance = getattr(getattr(vectors, "distance", None), "value", None)
@@ -116,9 +116,9 @@ def build_preflight_report(
                 failures.append(
                     f"Qdrant point count {count} does not match manifest {document_count}"
                 )
-            if int(vector_size or 0) != int(qdrant.get("vector_size", 0)):
+            if int(vector_size or 0) != qdrant.vector_size:
                 failures.append("Qdrant vector size does not match config")
-            if str(distance or "").lower() != str(qdrant.get("distance", "")).lower():
+            if str(distance or "").lower() != qdrant.distance.lower():
                 failures.append("Qdrant distance does not match config")
         except Exception as exc:
             qdrant_report["error"] = f"{type(exc).__name__}: {exc}"

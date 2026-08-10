@@ -5,8 +5,8 @@ import subprocess
 import sys
 from pathlib import Path
 
+from src.config import load_config
 from src.evaluation.certification import build_preflight_report
-from src.utils.config import load_config
 
 
 def main() -> None:
@@ -22,7 +22,7 @@ def main() -> None:
         for failure in preflight["failures"]:
             print(f"PRECHECK FAILED: {failure}")
         raise SystemExit(1)
-    run_dir = Path(config["output"]["runs_dir"]) / args.run_name
+    run_dir = Path(config.output.runs_dir) / args.run_name
     subprocess.run(
         [
             sys.executable,

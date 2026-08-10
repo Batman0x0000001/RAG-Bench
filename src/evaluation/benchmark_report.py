@@ -6,7 +6,6 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Any, Iterable
 
-
 DEFAULT_K_VALUES = (1, 5, 10, 20)
 
 

@@ -3,9 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+from src.config import load_config
 from src.evaluation.certification import build_preflight_report, certify_run
-from src.evaluation.experiment_protocol import source_tree_sha256
-from src.utils.config import load_config
+from src.evaluation.reproducibility import source_tree_sha256
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -106,10 +106,19 @@ def test_preflight_reports_missing_model_and_hash(tmp_path: Path) -> None:
     )
     _write_jsonl(documents, [{"chunk": "x"}])
     config = load_config()
-    config["data"]["questions_file"] = str(questions)
-    config["data"]["manifest_file"] = str(documents)
-    config["cross_encoder"]["model_path"] = ""
-    config["cross_encoder"]["model_tree_sha256"] = ""
+    config = config.model_copy(
+        update={
+            "data": config.data.model_copy(
+                update={
+                    "questions_file": str(questions),
+                    "manifest_file": str(documents),
+                }
+            ),
+            "cross_encoder": config.cross_encoder.model_copy(
+                update={"model_path": "", "model_tree_sha256": ""}
+            ),
+        }
+    )
 
     report = build_preflight_report(
         config,

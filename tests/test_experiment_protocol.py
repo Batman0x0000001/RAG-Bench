@@ -3,21 +3,15 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from scripts.run_benchmark import benchmark_prompt_texts
-
-from src.evaluation.experiment_protocol import (
-    build_question_metrics,
-    build_judge_confusion_matrix,
-    build_recall_funnel,
-    build_run_manifest,
-    prepare_blind_dataset,
-    summarize_question_metrics,
-)
+from src.config import PricingConfig, load_config
+from src.evaluation.diagnostics import build_judge_confusion_matrix, build_recall_funnel
 from src.evaluation.experiment_config import (
     ABLATION_VARIANTS,
     apply_experiment_variant,
 )
-from src.utils.config import load_config
+from src.evaluation.metrics import build_question_metrics, summarize_question_metrics
+from src.evaluation.reproducibility import build_run_manifest, prepare_blind_dataset
+from src.graphs.prompt_registry import benchmark_prompt_texts
 
 
 def _write_jsonl(path: Path, rows: list[dict]) -> None:
@@ -50,15 +44,20 @@ def test_blind_dataset_excludes_all_gold_fields(tmp_path: Path) -> None:
         ],
     )
     blind_file = tmp_path / "questions.blind.jsonl"
-    config = {
-        "data": {
-            "name": "github_dev",
-            "source_type": "confluence",
-            "expected_questions": 1,
-            "gold_questions_file": str(questions),
-            "questions_file": str(blind_file),
+    base = load_config()
+    config = base.model_copy(
+        update={
+            "data": base.data.model_copy(
+                update={
+                    "name": "github_dev",
+                    "source_type": "confluence",
+                    "expected_questions": 1,
+                    "gold_questions_file": str(questions),
+                    "questions_file": str(blind_file),
+                }
+            )
         }
-    }
+    )
 
     manifest = prepare_blind_dataset(config)
     blind = json.loads(blind_file.read_text(encoding="utf-8"))
@@ -73,20 +72,20 @@ def test_blind_dataset_excludes_all_gold_fields(tmp_path: Path) -> None:
 
 
 def test_every_registered_ablation_changes_at_most_one_factor() -> None:
-    for name, overrides in ABLATION_VARIANTS.items():
+    for name, spec in ABLATION_VARIANTS.items():
         if name == "main":
-            assert overrides == {}
+            assert spec is None
         else:
-            assert len(overrides) == 1
+            assert spec is not None
 
 
 def test_variant_application_does_not_mutate_base_config() -> None:
     base = load_config()
     changed = apply_experiment_variant(base, "no_rerank")
 
-    assert base["features"]["llm_rerank"] is True
-    assert changed["features"]["llm_rerank"] is False
-    assert changed["retrieval"]["mode"] == "rrf"
+    assert base.features.llm_rerank is True
+    assert changed.features.llm_rerank is False
+    assert changed.retrieval.mode == "rrf"
 
 
 def test_no_fusion_guard_changes_only_the_guard_switch() -> None:
@@ -94,9 +93,15 @@ def test_no_fusion_guard_changes_only_the_guard_switch() -> None:
 
     changed = apply_experiment_variant(base, "no_fusion_guard")
 
-    assert ABLATION_VARIANTS["no_fusion_guard"] == {"features.fusion_rank_guard": False}
-    assert changed["features"]["llm_rerank"] is True
-    assert changed["features"]["fusion_rank_guard"] is False
+    spec = ABLATION_VARIANTS["no_fusion_guard"]
+    assert spec is not None
+    assert (spec.section, spec.field, spec.value) == (
+        "features",
+        "fusion_rank_guard",
+        False,
+    )
+    assert changed.features.llm_rerank is True
+    assert changed.features.fusion_rank_guard is False
 
 
 def test_run_manifest_redacts_secrets_and_hashes_inputs(tmp_path: Path) -> None:
@@ -104,13 +109,20 @@ def test_run_manifest_redacts_secrets_and_hashes_inputs(tmp_path: Path) -> None:
     documents = tmp_path / "documents.jsonl"
     questions.write_text("{}\n", encoding="utf-8")
     documents.write_text("{}\n", encoding="utf-8")
-    config = {
-        "data": {
-            "questions_file": str(questions),
-            "manifest_file": str(documents),
-        },
-        "llm": {"api_key": "never-write-this", "model": "fake"},
-    }
+    base = load_config()
+    config = base.model_copy(
+        update={
+            "data": base.data.model_copy(
+                update={
+                    "questions_file": str(questions),
+                    "manifest_file": str(documents),
+                }
+            ),
+            "llm": base.llm.model_copy(
+                update={"api_key": "never-write-this", "model": "fake"}
+            ),
+        }
+    )
 
     first = build_run_manifest(config, project_root=tmp_path, prompt_texts={"p": "same"})
     second = build_run_manifest(config, project_root=tmp_path, prompt_texts={"p": "same"})
@@ -140,7 +152,8 @@ def test_question_metrics_keep_unknown_cost_as_null() -> None:
         "node_metrics": [{"node": "plan", "duration_ms": 12.5}],
         "retrieval_round": 2,
     }
-    row = build_question_metrics("q1", state, {})
+    pricing = PricingConfig(input_per_million=None, output_per_million=None)
+    row = build_question_metrics("q1", state, pricing)
 
     assert row["total_tokens"] == 180
     assert row["cost"] is None
@@ -186,7 +199,8 @@ def test_question_metrics_aggregate_ce_and_verification_events() -> None:
         ],
     }
 
-    row = build_question_metrics("q1", state, {})
+    pricing = PricingConfig(input_per_million=None, output_per_million=None)
+    row = build_question_metrics("q1", state, pricing)
 
     assert row["cross_encoder"]["initial_scored_rounds"] == 0
     assert row["cross_encoder"]["deep_scored_rounds"] == 2

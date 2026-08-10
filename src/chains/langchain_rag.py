@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-from typing import Any
-
 from langchain.chat_models import init_chat_model
 from langchain_core.documents import Document
 from langchain_core.language_models import BaseChatModel
 from langchain_core.prompts import ChatPromptTemplate
 
+from src.config import LlmConfig
 
 ANSWER_PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -38,21 +37,21 @@ ANSWER_PROMPT = ChatPromptTemplate.from_messages(
 )
 
 
-def build_chat_model(llm_config: dict[str, Any]) -> BaseChatModel:
-    provider = llm_config.get("provider", "anthropic_compatible")
+def build_chat_model(llm_config: LlmConfig) -> BaseChatModel:
+    provider = llm_config.provider
     if provider not in {"anthropic", "anthropic_compatible", "deepseek"}:
         raise ValueError(f"Unsupported LLM provider: {provider}")
 
     # DeepSeek 的 Anthropic-compatible API 使用 ChatAnthropic，但需要显式传入 base url 和 key。
-    api_key = llm_config.get("api_key") or None
-    base_url = llm_config.get("base_url") or None
+    api_key = llm_config.api_key or None
+    base_url = llm_config.base_url or None
     return init_chat_model(
-        model=llm_config["model"],
+        model=llm_config.model,
         model_provider="anthropic",
         api_key=api_key,
         base_url=base_url,
-        temperature=float(llm_config.get("temperature", 0.0)),
-        max_tokens=int(llm_config.get("max_tokens", 1024)),
+        temperature=llm_config.temperature,
+        max_tokens=llm_config.max_tokens,
     )
 
 

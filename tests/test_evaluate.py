@@ -4,7 +4,8 @@ from pathlib import Path
 
 import pytest
 
-from scripts.evaluate import run_official_evaluation
+from src.config import LlmConfig
+from src.evaluation.official import run_official_evaluation
 
 
 def test_official_evaluation_maps_anthropic_compatible_environment(
@@ -15,7 +16,7 @@ def test_official_evaluation_maps_anthropic_compatible_environment(
     def fake_run(command, *, cwd, env, check):
         captured.update(command=command, cwd=cwd, env=env, check=check)
 
-    monkeypatch.setattr("scripts.evaluate.subprocess.run", fake_run)
+    monkeypatch.setattr("src.evaluation.official.subprocess.run", fake_run)
     run_official_evaluation(
         official_repo=tmp_path,
         answers_file=tmp_path / "answers.jsonl",
@@ -25,12 +26,14 @@ def test_official_evaluation_maps_anthropic_compatible_environment(
         parallelism=3,
         correction=False,
         resume=False,
-        llm_config={
-            "provider": "anthropic_compatible",
-            "api_key": "secret",
-            "model": "deepseek-chat",
-            "base_url": "https://api.deepseek.com/anthropic",
-        },
+        llm_config=LlmConfig(
+            provider="anthropic_compatible",
+            api_key="secret",
+            model="deepseek-chat",
+            base_url="https://api.deepseek.com/anthropic",
+            temperature=0.0,
+            max_tokens=1024,
+        ),
     )
 
     assert captured["check"] is True
@@ -51,5 +54,12 @@ def test_official_evaluation_rejects_incomplete_llm_config(tmp_path: Path) -> No
             parallelism=1,
             correction=False,
             resume=False,
-            llm_config={"provider": "anthropic_compatible"},
+            llm_config=LlmConfig(
+                provider="anthropic_compatible",
+                api_key="",
+                model="deepseek-chat",
+                base_url="https://api.deepseek.com/anthropic",
+                temperature=0.0,
+                max_tokens=1024,
+            ),
         )

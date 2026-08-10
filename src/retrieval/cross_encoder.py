@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from pathlib import Path
 import threading
+from pathlib import Path
 from time import perf_counter
 from typing import Any
 
 from langchain_core.documents import Document
+
+from src.retrieval.candidate_text import extract_relevant_window, rank_candidate_chunks
 
 
 class CrossEncoderScorer:
@@ -94,8 +96,6 @@ class CrossEncoderScorer:
         self.last_latency_ms = None
         self.last_scored_count = 0
         try:
-            from src.graphs.nodes import extract_relevant_window, rank_candidate_chunks
-
             pairs: list[list[str]] = []
             pair_dsids: list[str] = []
             for dsid, chunks in documents_by_dsid.items():

@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import argparse
 
-from src.evaluation.experiment_protocol import prepare_blind_dataset
-from src.utils.config import load_config
+from src.config import load_config
+from src.evaluation.reproducibility import prepare_blind_dataset
 
 
 def main() -> None:

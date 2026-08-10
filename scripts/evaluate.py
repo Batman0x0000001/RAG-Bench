@@ -2,92 +2,16 @@ from __future__ import annotations
 
 import argparse
 import json
-import os
-import subprocess
-import sys
 from pathlib import Path
 
+from src.config import load_config
 from src.evaluation.benchmark_report import (
     load_jsonl,
     write_evaluation_outputs,
     write_question_subset,
 )
-from src.evaluation.experiment_protocol import build_recall_funnel
-from src.utils.config import load_config
-
-
-def run_official_evaluation(
-    official_repo: Path,
-    answers_file: Path,
-    questions_file: Path,
-    results_file: Path,
-    updated_questions_file: Path,
-    parallelism: int,
-    correction: bool,
-    resume: bool,
-    llm_config: dict,
-) -> None:
-    command = [
-        sys.executable,
-        "-m",
-        "src.scripts.answer_evaluation.metrics_based_eval",
-        "--answers-file",
-        str(answers_file),
-        "--questions-file",
-        str(questions_file),
-        "--results-file",
-        str(results_file),
-        "--parallelism",
-        str(parallelism),
-    ]
-    if correction:
-        command.extend(
-            [
-                "--updated-questions-file",
-                str(updated_questions_file),
-                "--uuid-index-cache-file",
-                str((official_repo / "generated_data" / "uuid_index.json").resolve()),
-            ]
-        )
-    else:
-        command.append("--no-correction")
-    if resume:
-        command.append("--resume")
-
-    child_env = os.environ.copy()
-    # 官方读取器未显式指定 encoding；Windows 上需在解释器启动前启用 UTF-8 模式。
-    child_env["PYTHONUTF8"] = "1"
-    provider = str(llm_config.get("provider") or "").lower()
-    api_key = str(llm_config.get("api_key") or "")
-    model = str(llm_config.get("model") or "")
-    base_url = str(llm_config.get("base_url") or "")
-    if not api_key or not model or not base_url:
-        raise ValueError(
-            "Official evaluation requires configured llm.api_key, llm.model and llm.base_url."
-        )
-    if provider in {"anthropic", "anthropic_compatible"}:
-        child_env.update(
-            {
-                "LLM_PROVIDER": "anthropic",
-                "LLM_API_KEY": api_key,
-                "LLM_MODEL_NAME": model,
-                "CHEAP_LLM_MODEL_NAME": model,
-                "ANTHROPIC_BASE_URL": base_url,
-            }
-        )
-    elif provider in {"openai", "openai_compatible"}:
-        child_env.update(
-            {
-                "LLM_PROVIDER": "openai",
-                "LLM_API_KEY": api_key,
-                "LLM_MODEL_NAME": model,
-                "CHEAP_LLM_MODEL_NAME": model,
-                "OPENAI_BASE_URL": base_url,
-            }
-        )
-    else:
-        raise ValueError(f"Unsupported official-evaluation LLM provider: {provider}")
-    subprocess.run(command, cwd=official_repo, env=child_env, check=True)
+from src.evaluation.diagnostics import build_recall_funnel
+from src.evaluation.official import run_official_evaluation
 
 
 def main() -> None:
@@ -125,13 +49,13 @@ def main() -> None:
     args = parser.parse_args()
 
     config = load_config(args.config)
-    questions_gold_file = config["data"]["gold_questions_file"]
-    source_type = config["data"]["source_type"]
+    questions_gold_file = config.data.gold_questions_file
+    source_type = config.data.source_type
     project_root = Path.cwd().resolve()
     run_dir = (
         Path(args.run_dir).resolve()
         if args.run_dir
-        else (project_root / config["output"]["runs_dir"] / config["run_name"]).resolve()
+        else (project_root / config.output.runs_dir / config.run_name).resolve()
     )
     official_repo = (project_root / args.official_repo).resolve()
     answers_file = run_dir / "answers.jsonl"
@@ -179,7 +103,7 @@ def main() -> None:
             parallelism=args.parallelism,
             correction=args.official_correction,
             resume=args.resume,
-            llm_config=config["llm"],
+            llm_config=config.llm,
         )
     if not official_results_file.exists():
         raise FileNotFoundError(

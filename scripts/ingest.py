@@ -4,13 +4,13 @@ import argparse
 import json
 import logging
 
+from src.config import load_config
 from src.ingestion.parse_documents import (
     extract_archives,
     parse_documents,
     summarize_documents,
     write_manifest,
 )
-from src.utils.config import load_config
 from src.utils.logging import setup_logging
 
 
@@ -33,26 +33,26 @@ def main() -> None:
 
     setup_logging()
     config = load_config(args.config)
-    data_config = config["data"]
-    source_type = args.source_type or data_config["source_type"]
+    data_config = config.data
+    source_type = args.source_type or data_config.source_type
 
     if args.extract:
-        extracted = extract_archives(data_config["archives_dir"], data_config["documents_dir"])
+        extracted = extract_archives(data_config.archives_dir, data_config.documents_dir)
         logging.info("Extracted %s json/txt files from archives", extracted)
 
     documents = parse_documents(
-        data_config["documents_dir"],
+        data_config.documents_dir,
         limit=args.limit,
         path=args.path,
         source_type=source_type,
     )
-    write_manifest(documents, data_config["manifest_file"])
+    write_manifest(documents, data_config.manifest_file)
     summary = summarize_documents(documents)
     logging.info(
         "Parsed %s chunks from %s source files into %s",
         summary["total_chunks"],
         summary["total_files"],
-        data_config["manifest_file"],
+        data_config.manifest_file,
     )
     logging.info("Ingestion summary:\n%s", json.dumps(summary, ensure_ascii=False, indent=2))
 
